@@ -13,7 +13,8 @@ var mic = source.slice(source.indexOf('function openMic('), source.indexOf('// S
 ].forEach(function (socketPath) {
   var subscription = new EventEmitter(), attempts = [];
   var context = {
-    VOICEINPUT: '', MIC_SUBSCRIBE: '', STREAM_WAIT: 2000,
+    VOICEINPUT: '', MIC_SUBSCRIBE: '', STREAM_WAIT: 2000, AUDIO_WAIT: 2500,
+    micStopping: false, shuttingDown: false,
     handles: [{subscribe: function () { return subscription; }}],
     setTimeout: function () {},
     clearTimeout: function () {},
@@ -42,10 +43,10 @@ console.log('ok   voiceinput connects to the socket from the stream reply');
 
 // The card may subscribe before or after the first PCM packet.
 var socket = new EventEmitter();
-var session = {state: 'listening', waitForMic: true, begun: 123, bytes: 0, pending: Buffer.alloc(0)};
-var levels = source.slice(source.indexOf('var meters = {};'), source.indexOf('function send('));
+var session = {state: 'listening', waitForMic: true, begun: 123, bytes: 0, windows: [], pending: Buffer.alloc(3200), filled: 0};
+var levels = source.slice(source.indexOf('var meters = '), source.indexOf('function send('));
 var service = {
-  current: session, Buffer: Buffer, WINDOW: 3200,
+  current: session, Buffer: Buffer, WINDOW: 3200, CARD_APP: 'com.haywire.localvoice.card',
   net: {connect: function () { return socket; }},
   speechLevel: function () { return 150; },
   log: function () {}

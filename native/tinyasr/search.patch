@@ -1,0 +1,298 @@
+--- a/src/fbank.rs
++++ b/src/fbank.rs
+@@ -38,2 +38,4 @@
+         let delta = (hi - lo) / (BINS + 1) as f64;
++        let frequencies: Vec<_> = (0..FFT / 2)
++            .map(|i| mel_scale(i as f64 * 16000.0 / FFT as f64)).collect();
+         let mel = (0..BINS)
+@@ -43,4 +45,3 @@
+                 let mut w = Vec::new();
+-                for i in 0..FFT / 2 {
+-                    let m = mel_scale(i as f64 * 16000.0 / FFT as f64);
++                for (i, &m) in frequencies.iter().enumerate() {
+                     if m > l && m < r {
+--- a/src/file.rs
++++ b/src/file.rs
+@@ -109,2 +109,26 @@
+
++    /// Identify a finished recording before pulling its first word. TinyLID
++    /// and ASR use the same Silero model, with different speech thresholds.
++    pub fn identify(&mut self, lid: &crate::lid::Model, candidates: &[&str]) -> Vec<(usize, usize)> {
++        assert!(self.audio_eof && self.base_frame == 0 && self.vad_done == 0);
++        let mut scores = Vec::with_capacity(self.total_samples / CHUNK);
++        let samples = &self.audio[..self.total_samples];
++        let ranges = lid.analyze_speech(samples, &mut self.vad, |p| scores.push(p)).unwrap_or_default();
++        let mut speech = Vec::with_capacity(self.total_samples);
++        // Preserve the onset before Silero fires on this pack. Use the
++        // original boundaries for speech timing and gap recovery.
++        let langs = self.m.langs();
++        let lead = if langs == ["en", "ru", "uk"] { SR as usize / 5 } else { 0 };
++        let mut previous = 0;
++        for &(start, end) in &ranges {
++            speech.extend_from_slice(&samples[start.saturating_sub(lead).max(previous)..end]);
++            previous = end;
++        }
++        if let Some((code, _)) = lid.detect_speech(&speech, candidates) {
++            self.lang = self.m.one_lang(&code).unwrap_or(self.lang);
++        }
++        self.heard_to_with(self.total_frames(), &scores);
++        ranges
++    }
++
+     /// Global count of complete 40 ms frames available so far.
+@@ -152,2 +176,6 @@
+     fn heard_to(&mut self, to: usize) {
++        self.heard_to_with(to, &[]);
++    }
++
++    fn heard_to_with(&mut self, to: usize, scores: &[f32]) {
+         let to = to.min(self.total_frames());
+@@ -162,3 +190,5 @@
+                 };
+-                let p = self.m.vad.chunk(&mut self.vad, chunk);
++                // Only a possible zero-padded tail remains after identification.
++                let p = scores.get(self.vad_done / CHUNK).copied()
++                    .unwrap_or_else(|| self.m.vad.chunk(&mut self.vad, chunk));
+                 self.vad_in = p > vad_on || (self.vad_in && p > vad_off);
+@@ -353,4 +383,6 @@
+             let (keep, next, ctx) = if !full || ws.len() < 2 {
+-                // a sentence end or the end of the audio
+-                if end {
++                // Local Voice strips terminal periods and ellipses. At EOF
++                // skip the encoder pass used only to choose between them.
++                // Keep the head for pauses and other punctuation systems.
++                if end || (last && end_mark(&self.m.asr.langs[self.lang]) == '.') {
+                     if let Some(last) = ws.last_mut() {
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -73,2 +73,5 @@
+ pub use vad::{Vad, VadState};
++
++#[cfg(feature = "std")]
++pub use model::during_preview;
+
+--- a/src/lid/mod.rs
++++ b/src/lid/mod.rs
+@@ -410,5 +410,10 @@
+     pub fn speech_ranges(&self, audio: &[f32]) -> Option<Vec<(usize, usize)>> {
++        self.analyze_speech(audio, &mut crate::VadState::new(), |_| {})
++    }
++
++    pub(crate) fn analyze_speech(
++        &self, audio: &[f32], st: &mut crate::VadState, mut record: impl FnMut(f32),
++    ) -> Option<Vec<(usize, usize)>> {
+         let vad = self.vad.as_ref()?;
+         let chunk = crate::vad::CHUNK;
+-        let mut st = crate::VadState::new();
+         let mut ranges: Vec<(usize, usize)> = Vec::new();
+@@ -417,3 +422,4 @@
+         for at in (0..audio.len() / chunk).map(|i| i * chunk) {
+-            let p = vad.chunk(&mut st, &audio[at..at + chunk]);
++            let p = vad.chunk(st, &audio[at..at + chunk]);
++            record(p);
+             end = at + chunk;
+@@ -601,2 +607,6 @@
+         let x = speech.as_deref().unwrap_or(audio);
++        self.detect_speech(x, candidates)
++    }
++
++    pub(crate) fn detect_speech(&self, x: &[f32], candidates: &[&str]) -> Option<(String, f32)> {
+         if x.is_empty() {
+--- a/src/model.rs
++++ b/src/model.rs
+@@ -20,2 +20,28 @@
+ use crate::kernels::{Linear, Packed, Quant, QuantF, Weight, exp, gemm_attn_qk, gemm_attn_wv, ln, sigmoid, tanh};
++
++// Only the decoder thread reads this. The reader thread signals via the atomic.
++#[cfg(feature = "std")]
++std::thread_local! {
++    static STOP: std::cell::RefCell<Option<std::sync::Arc<std::sync::atomic::AtomicBool>>> = const { std::cell::RefCell::new(None) };
++}
++
++#[cfg(feature = "std")]
++pub fn during_preview<R>(stop: std::sync::Arc<std::sync::atomic::AtomicBool>, work: impl FnOnce() -> R) -> R {
++    STOP.with(|slot| {
++        struct Clear;
++        impl Drop for Clear {
++            fn drop(&mut self) { STOP.with(|slot| slot.replace(None)); }
++        }
++        let _clear = Clear;
++        slot.replace(Some(stop));
++        work()
++    })
++}
++
++pub(crate) fn cancelled() -> bool {
++    #[cfg(feature = "std")]
++    return STOP.with(|slot| slot.borrow().as_ref().is_some_and(|v| v.load(std::sync::atomic::Ordering::Relaxed)));
++    #[cfg(not(feature = "std"))]
++    false
++}
+
+@@ -1738,3 +1764,18 @@
+                 };
+-                let b = ids.iter().map(|&i| jb[i as usize]).collect();
++                // Favor the start of an English word in Russian speech. A
++                // smaller continuation bonus avoids favoring long spellings.
++                // Special tokens such as <dup:en:...> are not words.
++                let mixed = first_all && langs[k as usize].code == "ru"
++                    && langs.iter().map(|l| l.code.as_str()).eq(["en", "ru", "uk"]);
++                let b = ids.iter().map(|&i| {
++                    let bias = if mixed && (shared..shared + size).contains(&i) {
++                        match w.pieces.get(i as usize) {
++                            Some(p) if !p.starts_with('<') && p.bytes().any(|b| b.is_ascii_alphabetic()) => {
++                                if p.starts_with('▁') { 2.4 } else { 0.4 }
++                            }
++                            _ => 0.0,
++                        }
++                    } else { 0.0 };
++                    jb[i as usize] + bias
++                }).collect();
+                 (Linear { w: lw, b: Some(b) }, ids)
+@@ -1800,2 +1841,3 @@
+         for (s, st) in self.stacks.iter().enumerate() {
++            if states.is_none() && cancelled() { return (Vec::new(), 0); }
+             if st.dim != cd {
+@@ -2223,2 +2265,13 @@
+         let (out, ids) = &self.joiner.out[lang];
++        // This pack tends to omit words near Russian/English switches.
++        // Slightly compensate the blank preference during full-context search.
++        let credit = if self.langs[lang].code == "ru"
++            && self.langs.iter().map(|l| l.code.as_str()).eq(["en", "ru", "uk"]) { 0.15 } else { 0.0 };
++        // Discourage switching alphabets inside a single word, but let
++        // punctuation, digits and new words change scripts freely.
++        let letters = |c: char| match c {
++            'a'..='z' | 'A'..='Z' => 1i8,
++            'а'..='я' | 'А'..='Я' | 'ё' | 'Ё' => -1,
++            _ => 0,
++        };
+         let lsm_into = |v: &[f32], dst: &mut Vec<f32>| {
+@@ -2239,2 +2292,6 @@
+         };
++        // TDT paths with different durations can reach the same token prefix
++        // on many frames. Prediction depends on tokens, not acoustic time.
++        const CACHE_SIZE: usize = 32;
++        let mut recent = alloc::collections::VecDeque::<Decoding>::with_capacity(CACHE_SIZE);
+         let mut buckets: Vec<Vec<Hyp>> = (0..t).map(|_| Vec::new()).collect();
+@@ -2251,2 +2308,3 @@
+         for i in 0..t {
++            if cancelled() { return Vec::new(); }
+             let mut cur = core::mem::take(&mut buckets[i]);
+@@ -2269,5 +2327,19 @@
+                     pend.clear();
+-                    pend.extend(cur.iter().filter(|h| h.pending).map(|h| h.toks.last().unwrap().id));
+-                    let mut decs: Vec<&mut Decoding> = cur.iter_mut().filter(|h| h.pending).map(|h| { h.pending = false; &mut h.dec }).collect();
++                    let mut decs = Vec::with_capacity(cur.len());
++                    for h in cur.iter_mut().filter(|h| h.pending) {
++                        h.pending = false;
++                        let id = h.toks.last().unwrap().id;
++                        let key = (&id, h.dec.ctx.as_slice());
++                        if let Some(hit) = recent.iter().rev().find(|d| d.ctx.split_last() == Some(key)) {
++                            h.dec = hit.clone();
++                        } else {
++                            pend.push(id);
++                            decs.push(&mut h.dec);
++                        }
++                    }
+                     self.advance_batch(&mut decs, &pend, &mut ihc);
++                    for dec in decs {
++                        if recent.len() == CACHE_SIZE { recent.pop_front(); }
++                        recent.push_back(dec.clone());
++                    }
+                 }
+@@ -2283,2 +2355,6 @@
+                     // this hypothesis' best `beam` (token, duration) pairs
++                    let last = if credit > 0.0 {
++                        hy.toks.last().and_then(|t| self.pieces.get(t.id as usize))
++                            .and_then(|p| p.chars().next_back()).map_or(0, letters)
++                    } else { 0 };
+                     let kk = beam.min(lt.len());
+@@ -2292,3 +2368,7 @@
+                         };
++                        let biased = if ids[idx] == 0 { biased } else { biased + credit };
+                         if top.len() < kk || biased > top.last().unwrap().0 {
++                            let mixed = last != 0 && self.pieces.get(ids[idx] as usize)
++                                .and_then(|p| p.chars().next()).is_some_and(|c| letters(c) == -last);
++                            let biased = if mixed { biased - 3.0 } else { biased };
+                             let pos = top.iter().position(|&(v, _)| biased > v).unwrap_or(top.len());
+@@ -2428,2 +2508,3 @@
+     pub fn search(&self, enc: &[f32], te: usize, lang: usize, beam: usize, serial_dec: bool, ctx: Option<&crate::context::ContextGraph>) -> Vec<Token> {
++        if te == 0 || cancelled() { return Vec::new(); }
+         let search = || {
+@@ -2445,3 +2526,6 @@
+         };
+-        if serial_dec { crate::par::serial(search) } else { search() }
++        // Small TDT steps on TV cores spend more time waking workers
++        // than computing. The acoustic encoder still uses the full pool.
++        let tv = cfg!(target_arch = "aarch64");
++        if serial_dec || (tv && self.dur.is_some()) { crate::par::serial(search) } else { search() }
+     }
+@@ -2479,7 +2563,12 @@
+             if let Some(l) = &self.lstm {  // hybrid decoder: + the LSTM output after [blank] + the text (eou_head.py)
+-                let (mut hs, mut cs) = (vec![0.0; l.hidden], vec![0.0; l.hidden]);
+-                for &i in [0].iter().chain(&ids) {
+-                    l.step(&self.dec_emb.row(i), &mut hs, &mut cs);
+-                }
+-                let p = l.proj.apply(&hs, 1);
++                // Greedy decoding has already consumed [blank] and the labels.
++                // Recompute only when the end-of-turn symbol was removed.
++                if ids.len() != toks.len() {
++                    dec.h.fill(0.0);
++                    dec.c.fill(0.0);
++                    for &i in [0].iter().chain(&ids) {
++                        l.step(&self.dec_emb.row(i), &mut dec.h, &mut dec.c);
++                    }
++                }
++                let p = l.proj.apply(&dec.h, 1);
+                 y.iter_mut().zip(&p).for_each(|(a, b)| *a += l.gate * b);
+--- a/src/session.rs
++++ b/src/session.rs
+@@ -49,2 +49,4 @@
+     opt: Options,
++    #[cfg(feature = "std")]
++    live: Option<alloc::sync::Arc<crate::par::Exec>>,
+     #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+@@ -103,2 +105,4 @@
+             opt,
++            #[cfg(feature = "std")]
++            live: None,
+             lang,
+@@ -172,3 +176,14 @@
+         let m = self.m;
+-        m.with_threads(|| self.push_here(x))
++        // Leave CPU time for the floating card while listening. The final
++        // Transcription still runs on the model's full worker pool.
++        m.with_threads(|| {
++            #[cfg(feature = "std")]
++            if crate::par::threads() > 2 {
++                use crate::par::{Exec, Pool, enter};
++                use std::sync::Arc;
++                let pool = self.live.get_or_insert_with(|| Arc::new(Exec::Pool(Pool::new(2)))).clone();
++                return enter(Some(&pool), || self.push_here(x));
++            }
++            self.push_here(x)
++        })
+     }
+@@ -182,3 +197,9 @@
+         let frames: Vec<f32> = self.pending.drain(..n).collect();
++        // A multilingual session starts with the audio already used for
++        // language detection. Skip stale intermediate refreshes during replay.
++        if self.pos == 0 && n >= 2 * REFRESH as usize {
++            self.gap = n.min(3 * REFRESH as usize) as f64;
++        }
+         for f in frames.chunks_exact(FR as usize) {
++            if crate::model::cancelled() {break;}
+             self.frame(f);
+@@ -353,3 +374,3 @@
+         }
+-        let (x, map) = {
++        let (mut x, map) = {
+             let (fr, v) = self.frames(a, b);
+@@ -357,2 +378,7 @@
+         };
++        // For this pack's Russian previews, 480 ms of the synthetic
++        // silence from compress() is enough. Never shorten captured speech.
++        if !final_pass && self.lang() == "ru" && self.m.langs() == ["en", "ru", "uk"] {
++            x.truncate(x.len() - TAIL + 12 * FR as usize);
++        }
+         self.dec_len = map.len() as i64 * FR;

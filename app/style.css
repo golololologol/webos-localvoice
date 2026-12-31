@@ -109,6 +109,7 @@ p { font-size: 13px; line-height: 1.5; }
 .note.go { color: var(--green); }
 .row { display: flex; align-items: center; }
 .row > * + * { margin-left: 8px; }
+.screen-settings .ctl { flex: 1 1 0; white-space: nowrap; }
 /* Keeps its width as Cancel, so that the buttons beside it stay put. */
 #tune { min-width: 150px; }
 #speech { width: 150px; text-align: center; font-size: 12.5px; color: var(--text); }
@@ -126,6 +127,9 @@ p { font-size: 13px; line-height: 1.5; }
   font-size: 17px; line-height: 1.45; color: var(--text);
 }
 #test.empty { color: var(--text-faint); }
+#test.result { animation: show-result .12s ease-out; }
+@media (prefers-reduced-motion: reduce) { #test.result { animation: none; } }
+@keyframes show-result { from { opacity: 0; } to { opacity: 1; } }
 
 footer { flex: none; margin-top: 2px; text-align: center; font-size: 10.5px; color: var(--text-faint); }
 
@@ -142,6 +146,24 @@ footer { flex: none; margin-top: 2px; text-align: center; font-size: 10.5px; col
 .language-list { position: absolute; top: 100%; right: 0; z-index: 2; min-width: 110px; max-height: 135px; overflow-y: auto; padding: 6px 10px; border: 1px solid var(--border); border-radius: 8px; background: var(--bg); box-shadow: 0 4px 12px rgba(0, 0, 0, 0.3); color: var(--text); font-size: 12px; line-height: 1.65; list-style: none; }
 .language-list.above { top: auto; bottom: 100%; }
 .model-description { margin-top: 6px; font-size: 12px; }
+.model-description:empty { display: none; }
+.pack-picker { margin: 4px 0 12px; }
+.pack-caption { font-size: 11px; color: var(--text-faint); margin-bottom: 4px; }
+.pack-select { width: 100%; text-align: left; display: flex; justify-content: space-between; align-items: center; }
+.pack-name { min-width: 0; }
+.pack-arrow { width: 8px; height: 8px; margin: -4px 3px 0 15px; flex: none; border: solid currentColor; border-width: 0 2px 2px 0; transform: rotate(45deg); }
+.pack-select[aria-expanded="true"] .pack-arrow { transform: rotate(225deg); margin-top: 4px; }
+.pack-options { margin-top: 4px; padding: 3px; border: 1px solid var(--border); border-radius: 6px; background: var(--bg); max-height: 170px; overflow-y: auto; }
+.pack-option { display: flex; justify-content: space-between; align-items: center; width: 100%; color: var(--text); border: 1px solid transparent; border-radius: 4px; background: transparent; padding: 7px 9px; font: 500 12px var(--font); text-align: left; }
+.pack-option[aria-selected="true"] { background: rgba(90,169,230,0.12); }
+.pack-option:hover, .pack-option:focus { outline: none; border-color: var(--blue); background: rgba(90,169,230,0.22); }
+.pack-option-state { flex: none; max-width: 45%; text-align: right; color: var(--text-faint); font-size: 10px; margin-left: 10px; }
+.pack-option-state.active-pack { color: var(--green); }
+.pack-summary, .pack-language-hint { color: var(--text-faint); font-size: 11px; margin-top: 6px; }
+.pack-languages { margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--border-soft); }
+.pack-language-buttons { display: flex; flex-wrap: wrap; margin-right: -6px; margin-bottom: -6px; }
+.model .pack-language { font-size: 11.5px; min-width: 0; padding: 6px 9px; margin: 0 6px 6px 0; }
+.pack-language[aria-pressed="true"]:disabled { opacity: .7; }
 .facts { font-size: 12px; color: var(--text-dim); }
 .url { margin-top: 6px; font-size: 10.5px; color: var(--text-faint); word-break: break-all; }
 .bar { height: 8px; margin-top: 12px; overflow: hidden; border-radius: 4px; background: var(--panel-2); border: 1px solid var(--border-soft); }
@@ -149,7 +171,7 @@ footer { flex: none; margin-top: 2px; text-align: center; font-size: 10.5px; col
 .bar.white i { background: #fff; }
 /* Checking has no measure of its own, so a short stripe sweeps across. */
 .bar.wait i { width: 30%; -webkit-transform: none; transform: none; animation: sweep 1.4s ease-in-out infinite; }
-@keyframes sweep { from { margin-left: -30%; } to { margin-left: 100%; } }
+@keyframes sweep { from { transform: translateX(-100%); } to { transform: translateX(333.333%); } }
 .gauges { display: none; flex: none; justify-content: space-between; margin-bottom: 14px; }
 .gauge { width: calc((100% - 14px) / 2); }
 .gauge .bar { margin-top: 6px; }
@@ -169,23 +191,6 @@ footer { flex: none; margin-top: 2px; text-align: center; font-size: 10.5px; col
 
 /* webOS 5 runs Chrome 68, which has no gap for flex layouts, so spaces between items are margins. */
 .topline > * + * { margin-left: 14px; }
-
-/* ---------- Compatibility report: a form over the page ---------- */
-#compat { position: fixed; left: 0; top: 0; width: 100%; height: 100%; z-index: 5; display: none; align-items: center; justify-content: center; background: rgba(4, 12, 17, 0.82); }
-#compat .sheet { width: 620px; padding: 20px 24px; border: 1px solid var(--border); border-radius: 10px; background: var(--bg); }
-#compat .lead { margin-bottom: 12px; font-size: 12.5px; color: var(--text-faint); }
-#questions .check { display: flex; align-items: center; margin-bottom: 6px; font-weight: 500; }
-.check i { flex: none; width: 16px; height: 16px; margin-right: 12px; border: 1.5px solid var(--text-dim); border-radius: 4px; }
-.check.on i { border-color: var(--green); background: var(--green); box-shadow: inset 0 0 0 3px var(--bg); }
-.check.on { color: var(--text); border-color: var(--border); }
-.check.on:focus { border-color: var(--blue); }
-.row.end { justify-content: flex-end; margin-top: 14px; }
-#reportCount { margin-left: 8px; font-weight: 400; letter-spacing: 0; text-transform: none; color: var(--text-dim); }
-#reportCount:empty { display: none; }
-/* Four cards fit the sidebar at 16:9 with a little less space around each. */
-.pane-right .card { padding: 12px 16px; margin-bottom: 10px; }
-.pane-right .section-label { margin-bottom: 9px; }
-.pane-right .note { margin-top: 7px; }
 
 /* ---------- Demo mode (demo.js) ---------- */
 .demo-tag {

@@ -5,6 +5,7 @@
 // shows: cycle (the default) plays the stages in turn; listening, recognising, heard, nothing (nothing
 // heard) or error keeps one stage on screen; false hides the card. words=false starts with the words left off the card,
 // and text= or voice= keeps one of the test phrases or voices (see test_inputs). look=pill shows the card's other look in place of the orb.
+// captions=true shows captions, and model=tinyasr-en-ru-uk demonstrates live previews.
 // Plain ES5, for the older web engines of webOS 5 and 6.
 window.LV_DEMO = (function () {
   'use strict';
@@ -72,7 +73,8 @@ window.LV_DEMO = (function () {
   }
   // ---------- What ctl.sh would answer ----------
   var st = {ok: true, enabled: true, running: true, blocked: false, speech: 150, button: 'hold',
-            model: 'moonshine-tiny-en', debug: false, words: options.words !== false, toasts: false, engine: 'always', loaded: true, engine_mb: 76, free_mb: 395, need_mb: 0, error: ''};
+            model: options.model || 'moonshine-tiny-en', debug: false, words: options.words !== false, toasts: false,
+            captions: !!options.captions, engine: 'always', loaded: true, engine_mb: 76, free_mb: 395, need_mb: 0, error: ''};
   if (look === 'off') st.enabled = st.running = false;
   if (look === 'starting') st.running = false;
   if (look === 'blocked') { st.running = false; st.blocked = true; }
@@ -102,6 +104,7 @@ window.LV_DEMO = (function () {
     else if (word[0] === 'debug') st.debug = word[1] === 'on';
     else if (word[0] === 'words') st.words = word[1] === 'on';
     else if (word[0] === 'toasts') st.toasts = word[1] === 'on';
+    else if (word[0] === 'captions') st.captions = word[1] === 'on';
     else if (word[0] === 'engine') { st.engine = word[1]; st.loaded = word[1] === 'always'; st.engine_mb = st.loaded ? 76 : 0; }
     else if (word[0] === 'speech') st.speech = +word[1];
     else if (cmd === 'typed') { var t = typed; typed = null; return t ? {text: t} : {}; }
@@ -109,15 +112,36 @@ window.LV_DEMO = (function () {
     else if (cmd === 'tune') { tuneAt = Date.now(); return {ok: true}; }
     else if (cmd === 'untune') { tuneAt = 0; return st; }
     else if (cmd === 'tuned') return tuneAt && Date.now() - tuneAt > 6000 ? (tuneAt = 0, {quiet: 60, voice: 420, level: 140}) : {};
-    else if (word[0] === 'models' || cmd === 'modelstate') return modelAnswer(word[1], word[2]);
-    else if (cmd === 'info') return {system: {modelName: 'OLED55BX6LB', firmwareVersion: '04.40.75', sdkVersion: '5.4.0'}, webos: '5.4.3', version: '0.4.4'};
+    else if (word[0] === 'models' || cmd === 'modelstate') return modelAnswer(word[1], word[2], word[3], word[4]);
     return st;
   }
-  function modelAnswer(op, id) {
+  function modelLanguage(id, code, mode) {
+    var m = models.models.filter(function (model) { return model.id === id; })[0];
+    if (!m || m.id.indexOf('tinyasr-') !== 0 || !m.installed || m.languages.length < 2 || m.languages.indexOf(code) < 0 || ['on', 'off'].indexOf(mode) < 0) {
+      return {error: 'Language is not available for this pack'};
+    }
+    var disabled = (m.disabledLanguages || []).filter(function (language) { return language !== code; });
+    if (mode === 'off') disabled.push(code);
+    if (disabled.length >= m.languages.length) return {error: 'Keep at least one language enabled'};
+    m.disabledLanguages = disabled;
+    return {ok: true, disabledLanguages: disabled};
+  }
+  function modelAnswer(op, id, code, mode) {
+    if (op === 'language') return modelLanguage(id, code, mode);
     if (op === 'get') job = {id: id, done: 0};
-    if (op === 'cancel') { models.job = {id: job.id, state: 'cancelled'}; job = null; }
+    if (op === 'cancel' && job) { models.job = {id: job.id, state: 'cancelled'}; job = null; }
     if (op === 'use') { models.chosen = models.running = st.model = id; }
-    if (op === 'delete') models.models.forEach(function (m) { if (m.id === id) m.installed = false; });
+    if (op === 'delete') {
+      models.models.forEach(function (m) {
+        if (m.id !== id) return;
+        m.installed = false;
+        delete m.disabledLanguages;
+      });
+      if (models.chosen === id) {
+        var fallback = models.models.filter(function (m) { return m.installed; })[0];
+        models.chosen = models.running = st.model = fallback ? fallback.id : '';
+      }
+    }
     if (job) {
       var m = models.models.filter(function (x) { return x.id === job.id; })[0];
       job.done = Math.min(m.bytes, job.done + 9e6);
@@ -127,19 +151,45 @@ window.LV_DEMO = (function () {
         models.job = {id: job.id, state: 'unpacking', done: m.bytes, total: m.bytes};
       } else {
         m.installed = true;
+        if (!models.chosen) models.chosen = models.running = st.model = m.id;
         models.job = null;
         job = null;
       }
     }
-    return models;
+    if (op === 'status') return models;
+    var state = {};
+    Object.keys(models).forEach(function (key) { if (key !== 'models') state[key] = models[key]; });
+    return state;
   }
   if (look === 'download') job = {id: 'moonshine-base-en', done: 40e6};
 
   // ---------- A stand-in for PalmServiceBridge ----------
+  function caption() {
+    if (!st.captions || (!st.running && stage === 'cycle')) return null;
+    var p = phase(), final = p === 'heard', text = words();
+    if (!final) {
+      if (p !== 'listening' || String(st.model).indexOf('tinyasr-') !== 0 || voice().gain < 0.15) return null;
+      var bits = text.split(' '), count = Math.floor((second() - (stage === 'listening' ? 0 : 1.6)) / 0.4);
+      text = bits.slice(0, Math.max(0, count)).join(' ');
+    }
+    return text ? {caption: text, captionSession: round() + 1, final: final, returnValue: true, subscribed: true} : null;
+  }
   function Bridge() {}
   Bridge.prototype.call = function (url, body) {
     var self = this;
     if (/getVoiceUiEvents/.test(url)) {
+      if (JSON.parse(body).captions) {
+        var previous = '';
+        this.feed = setInterval(function () {
+          var current = caption();
+          if (!current) return;
+          var reply = JSON.stringify(current);
+          if (reply === previous) return;
+          previous = reply;
+          self.onservicecallback(reply);
+        }, 100);
+        return;
+      }
       this.feed = setInterval(function () {
         self.onservicecallback(JSON.stringify({mean: st.running || stage !== 'cycle' ? mean() : 40, speechLevel: st.speech}));
       }, 100);
@@ -157,7 +207,7 @@ window.LV_DEMO = (function () {
   // ---------- The card ----------
   // On the TV the card is its own floating window; here it is a frame over the page. The service
   // would relaunch it for each new state, so this does the same.
-  var tag = null, frame = null, shown = '', shownWords = true, card = {};
+  var tag = null, frame = null, shown = '', shownWords = true, shownSession = 0, card = {};
   function relaunch(c) {
     card = c;
     var w = frame && frame.contentWindow;
@@ -172,12 +222,15 @@ window.LV_DEMO = (function () {
   };
   function play() {
     var p = st.running || stage !== 'cycle' ? phase() : 'idle';
-    if (p === shown && st.words === shownWords) return;
+    var captionSession = st.captions && p !== 'idle' ? round() + 1 : 0;
+    if (p === shown && st.words === shownWords && captionSession === shownSession) return;
     shown = p;
     shownWords = st.words;
-    var c = CARDS[p] || {state: 'close'};
+    shownSession = captionSession;
+    var c = Object.assign({}, CARDS[p] || {state: 'close'});
     c.hold = stage !== 'cycle';   // a chosen stage stays on screen
     c.words = st.words;
+    if (captionSession) c.captionSession = captionSession;
     if (options.look) c.look = options.look;
     if (options.note && (p === 'listening' || p === 'recognising')) c.note = options.note === true ? (p === 'listening' ? 'Keep holding' : 'Please wait') : options.note;
     if (p === 'heard') typed = words();

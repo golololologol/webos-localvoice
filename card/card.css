@@ -1,9 +1,107 @@
 html, body { margin: 0; height: 100%; background: transparent; color: #eef1f4; font-family: "LG Smart UI", Arial, sans-serif; }
+@font-face {
+  font-family: "Local Voice"; font-weight: 100 900; font-display: swap;
+  src: url(fonts/NotoSans-latin-wght.woff2) format("woff2");
+}
+@font-face {
+  font-family: "Local Voice"; font-weight: 100 900; font-display: swap;
+  src: url(fonts/NotoSans-cyrillic-wght.woff2) format("woff2");
+  unicode-range: U+0400-045F,U+0490-0491,U+04B0-04B1,U+2116;
+}
 /* The orb, centred above the bottom edge, where the pill sits. */
 #orb { position: fixed; left: 0; right: 0; bottom: 56px; display: flex; flex-direction: column; align-items: center; pointer-events: none; }
+/* The TV keyboard occupies the lower 41% of the screen. Move the entire
+   stack together, leaving a small gap above the keys when it is open. */
+#orb, #shell {
+  transform-origin: center bottom;
+  transition: transform 320ms cubic-bezier(.22,.72,.24,1);
+}
+.keyboard #orb, .keyboard #shell {
+  transform: translate3d(0,-38.5vh,0) scale(.8);
+}
+@media (prefers-reduced-motion: reduce) {
+  #orb, #shell { transition: none; }
+}
 /* Under the orb while the model loads, in the space below it, so that the orb stays put. */
 #orbNote { position: absolute; top: 100%; margin-top: 10px; white-space: nowrap; color: #eef1f4; font-size: 28px; line-height: 1.2; text-shadow: 0 1px 6px rgba(0, 0, 0, .8); }
 #orbNote:empty { display: none; }
+#orbNote.selectField {
+  top: auto; bottom: 20px; padding: 13px 25px 15px; border-radius: 30px;
+  overflow: hidden; background: rgba(9,18,32,.96); border: 1px solid rgba(215,237,255,.3);
+  font: 550 27px/1.25 "Local Voice", sans-serif; color: #f7fbff;
+  box-shadow: 0 5px 16px rgba(0,0,0,.25);
+}
+#orbNote.selectField span {
+  color: #bcdfdc; font-size: 24px; font-weight: 450; margin-left: 18px;
+  padding-left: 18px; border-left: 1px solid rgba(200,225,230,.32);
+}
+#orbNote.selectField i {
+  position: absolute; bottom: 0; height: 3px; left: 5%; right: 5%;
+  background: #87eacb; transform-origin: left center;
+  animation: selectionTime linear forwards;
+}
+@keyframes selectionTime { to { transform: scaleX(0); } }
+@media (prefers-reduced-motion: reduce) {
+  #orbNote.selectField i { display: none; }
+}
+/* The caption grows up from the orb. The dark surface keeps light film frames
+   legible without a backdrop filter or a full-screen compositing pass. */
+#captions {
+  position: absolute; bottom: 100%; left: 0; right: 0; margin-bottom: 26px;
+  text-align: center; pointer-events: none; opacity: 0; transform: translateY(4px);
+  transition: opacity .065s ease, transform .09s cubic-bezier(.2,.7,.25,1);
+}
+#captions.visible { opacity: 1; transform: translateY(0); }
+#caption {
+  position: relative; display: inline-block; vertical-align: bottom; max-width: 66.5%;
+}
+#captionSurface {
+  position: absolute; left: 0; top: 0; right: 0; bottom: 0;
+  box-sizing: border-box; border-radius: 32px;
+  border: 1px solid rgba(215,237,255,.32);
+  background: radial-gradient(ellipse at 50% 140%, rgba(35,107,105,.34), transparent 68%),
+              linear-gradient(160deg,rgba(23,32,49,.97),rgba(7,12,23,.97));
+  box-shadow: 0 12px 35px rgba(0,0,0,.35), inset 0 1px 1px rgba(255,255,255,.1);
+}
+#captionSurface:after {
+  content: ""; position: absolute; bottom: 0; left: 12%; right: 12%; height: 2px;
+  background: linear-gradient(90deg, transparent, #77edc6, #a2dcff, transparent);
+}
+/* The inner clip covers the horizontal padding as the bubble grows. Fade
+   only the text near either edge, leaving the surface, border and settled
+   words untouched. The fade is entirely within the padding at rest. */
+#phraseClip {
+  position: relative; padding: 19px 36px 21px; overflow: hidden;
+  -webkit-mask-image: linear-gradient(90deg, transparent 7px, #000 35px, #000 calc(100% - 35px), transparent calc(100% - 7px));
+  mask-image: linear-gradient(90deg, transparent 7px, #000 35px, #000 calc(100% - 35px), transparent calc(100% - 7px));
+}
+#phrase {
+  position: relative; font: 560 40px/54px "Local Voice", "LG Smart UI", Arial, sans-serif;
+  max-height: 108px; overflow: hidden; color: #f7fbff; letter-spacing: -.5px;
+  word-wrap: break-word; overflow-wrap: anywhere; text-shadow: 0 2px 6px rgba(0,0,0,.22);
+}
+#tail { white-space: nowrap; }
+#draft, #lastWord { color: #b6f5e1; }
+#draft.new-words, #lastWord.new-words { animation: reveal .1s ease-out; }
+#continuing { display: inline-block; vertical-align: middle; margin: 0 2px 5px 16px; line-height: 0; }
+#continuing i {
+  display: inline-block; margin: 0 3px; width: 7px; height: 7px;
+  border-radius: 50%; background: #9decd9;
+}
+#captions.visible #continuing i { animation: pulse 1.15s ease-in-out infinite; }
+#continuing i:nth-child(2) { animation-delay: .14s; }
+#continuing i:nth-child(3) { animation-delay: .28s; }
+#captions.final #continuing { display: none; }
+#captions.final #captionSurface {
+  background: radial-gradient(ellipse at 50% 145%, rgba(70,87,152,.35), transparent 65%),
+              linear-gradient(165deg,rgba(25,34,52,.97),rgba(8,14,24,.97));
+}
+@keyframes reveal { from { opacity: .42; } to { opacity: 1; } }
+@keyframes pulse { 0%, 65%, 100% { opacity: .4; } 32% { opacity: 1; } }
+@media (prefers-reduced-motion: reduce) {
+  #captions { transition: none; }
+  #draft.new-words, #lastWord.new-words, #captions.visible #continuing i { animation: none; }
+}
 #shell { position: fixed; left: 0; right: 0; bottom: 72px; text-align: center; }
 /* One layout for every stage, so that the card keeps its size from listening to the words heard.
    Without the words line (the app's Words on the card setting) it is a narrower pill. */

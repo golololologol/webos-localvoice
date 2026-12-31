@@ -17,6 +17,8 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         path = path.split("?", 1)[0].split("#", 1)[0]
         if path == "/card/level.js":
             return str(ROOT / "app/level.js")
+        if path.startswith("/card/fonts/"):
+            return super().translate_path(path[len("/card"):])
         if path.startswith("/card/orb/"):
             return str(ROOT / "orb" / path[len("/card/orb/"):])
         if path.startswith("/card/"):

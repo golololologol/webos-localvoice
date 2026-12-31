@@ -1,0 +1,128 @@
+'use strict';
+var assert = require('assert');
+var fixture = require('./service-fixture');
+var t = fixture.service(true, true), c = t.context;
+var launches = [];
+c.fs.existsSync = function (file) { return file === c.CAPTIONS || file === c.HIDRAW_SERVICE; };
+c.bus = function (uri, params, done) {
+  if (uri.endsWith('/getForegroundAppInfo')) return done({appId: 'example.player'});
+  launches.push(params);
+  done({returnValue: true});
+};
+function watch(token, id, appId) {
+  var msg = fixture.request(token, 'getVoiceUiEvents',
+    {subscribe: true, captions: true, captionSession: id}, appId);
+  c.request(msg, t.handle);
+  return msg;
+}
+function start(token) {
+  var message = fixture.request(token);
+  c.request(message, t.handle);
+  return message;
+}
+
+var first = start('first');
+var id = c.current.captionSession;
+assert.ok(id);
+assert.strictEqual(launches[0].params.card.captionSession, id);
+var rejected = watch('other', id, 'another.app');
+assert.strictEqual(rejected.events[0].returnValue, false);
+var level = fixture.request('meter', 'getVoiceUiEvents', {subscribe: true});
+c.request(level, t.handle);
+c.captions.publish(id, 'quiet preview followed by words', false);
+var card = watch('card', id, c.CARD_APP);
+assert.strictEqual(card.events[0].caption, 'quiet preview');
+c.captions.publish(id, 'quiet preview', false);
+assert.strictEqual(card.events.length, 1);
+var secondCard = watch('relaunch', id, c.CARD_APP);
+c.subscriptionCancelled(card, t.handle);
+c.captions.publish(id, 'the final words', true);
+assert.strictEqual(secondCard.events[1].final, true);
+assert.strictEqual(secondCard.events[1].caption, 'the final words');
+assert.strictEqual(rejected.events.length, 1);
+assert.ok(!level.events.some(function (e) { return e.caption; }));
+assert.ok(!first.events.some(function (e) { return e.caption; }));
+assert.ok(!/quiet preview|the final words/.test(JSON.stringify(launches)));
+console.log('ok   only the card sees private captions, including a late subscriber');
+
+var next = start('second');
+var nextId = c.current.captionSession;
+assert.notStrictEqual(nextId, id);
+assert.strictEqual(watch('stale', id, c.CARD_APP).events[0].returnValue, false);
+var fresh = watch('fresh', nextId, c.CARD_APP);
+c.captions.publish(id, 'stale text', false);
+c.captions.publish(nextId, 'new preview followed by words', false);
+assert.strictEqual(fresh.events.length, 2);
+assert.strictEqual(fresh.events[1].caption, 'new preview');
+c.subscriptionCancelled(next, t.handle);
+assert.strictEqual(c.captions.latest, null);
+console.log('ok   replacement resets the previous final and cancellation clears text');
+
+c.field = true;
+start('typing');
+assert.strictEqual(c.current.captions, false);
+c.field = false;
+c.request(fixture.request('tune', 'recognizeVoice', {subscribe: true, localvoice: {quiet: true}}), t.handle);
+assert.strictEqual(c.current.captions, false);
+c.fs.existsSync = function () { return false; };
+start('off');
+assert.strictEqual(c.current.captions, false);
+console.log('ok   no captions in calibration, an unprepared text field or disabled sessions');
+
+var feed = c.captions;
+feed.begin('immediate');
+assert.strictEqual(feed.stabilize('Открой сериал'), 'Открой');
+assert.strictEqual(feed.stabilize('Открой сериал Westworld'), 'Открой сериал');
+assert.strictEqual(feed.stabilize('Другой ответ который может ещё полностью измениться'), '');
+assert.strictEqual(feed.stabilize('Открой сериал Westworld и включи вторую серию'), '');
+assert.strictEqual(feed.stabilize('Открой сериал Westworld и включи третий сезон'), 'Открой сериал Westworld и включи');
+console.log('ok   contradicting drafts need a second reading before replacing visible words');
+feed.begin('same-length');
+assert.strictEqual(feed.stabilize('Егор Крит'), 'Егор');
+assert.strictEqual(feed.stabilize('Егор Крит песни'), 'Егор Крит');
+assert.strictEqual(feed.stabilize('Егор Крид песни'), '');
+assert.strictEqual(feed.stabilize('Егор Крид музыка'), 'Егор Крид');
+assert.strictEqual(feed.stabilize('ЕГОР КРИД музыка…'), '');
+assert.strictEqual(feed.stabilize('Егор'), '');
+console.log('ok   a confirmed surname correction can replace equally long visible text');
+feed.begin('unfinished');
+assert.strictEqual(feed.stabilize('П'), '');
+assert.strictEqual(feed.stabilize('П...'), '');
+assert.strictEqual(feed.stabilize('Партнёр'), '');
+assert.strictEqual(feed.stabilize('Партнёров, networking'), 'Партнёров');
+assert.strictEqual(feed.stabilize('Партнёр'), '');
+console.log('ok   first complete word can appear immediately, incomplete guesses wait');
+feed.begin('punctuation');
+assert.strictEqual(feed.stabilize('Покажи трей'), 'Покажи');
+assert.strictEqual(feed.stabilize('Покажи трей…'), '');
+assert.strictEqual(feed.stabilize('Покажи трейлер сериала'), '');
+assert.strictEqual(feed.stabilize('Покажи трейлер сериала сегодня'), 'Покажи трейлер сериала');
+console.log('ok   punctuation alone cannot confirm a fragment after visible words');
+feed.begin('stable');
+assert.strictEqual(feed.stabilize('Найдите'), '');
+assert.strictEqual(feed.stabilize('Найди мне три'), '');
+assert.strictEqual(feed.stabilize('Найди мне трейлер'), 'Найди мне');
+assert.strictEqual(feed.stabilize('Найди мне трейлер. С русскими суп'), 'Найди мне трейлер');
+assert.strictEqual(feed.stabilize('Найди мне'), '');
+feed.begin('next');
+assert.strictEqual(feed.stabilize('映画を探して'), '映画を');
+console.log('ok   live text withholds unstable word endings and avoids retracting the line');
+
+feed.begin('joined-title');
+assert.strictEqual(feed.stabilize('看Westwo'), '');
+assert.strictEqual(feed.stabilize('看Westworld第二季'), '看');
+assert.strictEqual(feed.stabilize('看 Westworld 第二季今天'), '看 Westworld 第二季');
+assert.strictEqual(feed.stabilize('看Westworld第二季'), '');
+feed.begin('joined-spaced-title');
+assert.strictEqual(feed.stabilize('映画を探して'), '映画を');
+assert.strictEqual(feed.stabilize('映画を探して Westworld'), '映画を探して');
+assert.strictEqual(feed.stabilize('映画を探して Westworld 第二季'), '映画を探して Westworld');
+feed.begin('joined-combining-marks');
+assert.strictEqual(feed.stabilize('ガラスを探して'), 'ガラスを');
+feed.begin('joined-khmer');
+assert.strictEqual(feed.stabilize('សួស្តី'), '');
+assert.strictEqual(feed.stabilize('សួស្តីខ្ញុំ'), 'សួស្តី');
+assert.strictEqual(feed.stabilize('សួស្តីខ្ញុំយ៉ាងម៉េច'), 'សួស្តីខ្ញុំ');
+feed.begin('joined-thai');
+assert.strictEqual(feed.stabilize('กำลังค้นหาWestworld第二季'), 'กำลังค้นหาWestworld');
+console.log('ok   joined scripts preserve complete Latin titles, space changes and combining marks');

@@ -7,8 +7,11 @@
   var CTL = '/media/developer/apps/usr/palm/applications/com.haywire.localvoice/init/ctl.sh';
   var EXEC = 'luna://org.webosbrew.hbchannel.service/exec';
   var FOR_SHOW = 3500;    // a finished card stays this long
-  var FOR_WORK = 30000;   // a working one no longer than this, should the service go quiet
+  var FOR_LISTEN = 30000;
+  var FOR_DECODE = 60000; // allow for a cold model load (30 s) plus decoding (25 s)
   var FOR_NOTHING = 1200; // the orb's noInput, when nothing was heard, stays only this long
+  var FOR_CAPTION = 1800;
+  var FOR_REPEAT = 4000; // keep the same TopUI window for a follow-up
   var METER = 'luna://com.webos.service.voiceconductor/getVoiceUiEvents';
   // How far each bar moves with the voice, as in the icon: the second and second-to-last bars reach
   // high and rise early (a lower RISE lifts a soft voice more), and each bar trembles on its own by
@@ -33,8 +36,11 @@
   var bars = document.getElementById('bars').children;
   var line = document.getElementById('line'), text = document.getElementById('text');
   var timer = null, glide = null, scroller = null, bridge = null, feed = null, state = '', look = '';
+  var closing = null;
   var orb = null, orbConfig = null, orbLevel = 0, speaking = false, note = null;
   var waitingForMic = '', readyMic = '';
+  var selectUntil = 0, fadeCaption = null;
+  var channel = null, resident = false, onDemand = false;
 
   function params() {
     if (demo) return demo.card();
@@ -50,6 +56,7 @@
   }
   // Levels arrive ten times a second, and the transition in the stylesheet fills the gaps.
   function level(o) {
+    if (selectUntil && o.selectUntil !== undefined && o.selectUntil !== selectUntil) return close();
     if (o.micReady) {
       readyMic = o.micReady;
       if (waitingForMic === readyMic) document.body.style.visibility = '';
@@ -78,13 +85,42 @@
       height(i, Math.max(REST, v));
     }
   }
+  function cancel(bridge) {
+    if (bridge) { try { bridge.cancel(); } catch (e) {} }
+  }
+  function reset() {
+    selectUntil = 0;
+    clearTimeout(fadeCaption);
+    clearTimeout(closing);
+    clearTimeout(glide);
+    clearTimeout(timer);
+    clearTimeout(scroller);
+    glide = null;
+    var oldFeed = feed, oldBridge = bridge;
+    feed = bridge = null;
+    cancel(oldFeed);
+    cancel(oldBridge);
+  }
   function listen() {
-    if (feed) return;
-    feed = new Bridge();
-    feed.onservicecallback = function (msg) {
-      try { level(JSON.parse(msg)); } catch (e) {}
+    var active = feed = new Bridge();
+    active.onservicecallback = function (msg) {
+      if (active !== feed) return;
+      var reading;
+      try { reading = JSON.parse(msg); } catch (e) { return; }
+      if (reading.returnValue === false) {
+        feed = null;
+        cancel(active);
+        document.body.style.visibility = '';
+        return;
+      }
+      level(reading);
     };
-    feed.call(METER, '{"subscribe":true}');
+    try { active.call(METER, '{"subscribe":true}'); }
+    catch (e) { document.body.style.visibility = ''; }
+  }
+  function duration(finished) {
+    if (state === 'listening') return FOR_LISTEN;
+    return state === 'recognising' ? FOR_DECODE : finished;
   }
   // The words sit on one line; longer ones scroll to their end once, after a moment.
   function scroll(words) {
@@ -116,7 +152,7 @@
     if (state === 'listening') listen();
     clearTimeout(timer);
     if (c.hold) return;   // the app's demo, keeping one stage on screen
-    timer = setTimeout(close, state === 'listening' || state === 'recognising' ? FOR_WORK : FOR_SHOW + extra);
+    timer = setTimeout(close, duration(FOR_SHOW + extra));
   }
   // The look, read once and kept in the package. A synchronous request also reads a file:// page.
   function loadOrbConfig() {
@@ -129,6 +165,22 @@
       orbConfig = JSON.parse(r.responseText) || {};
     } catch (e) {}
     return orbConfig;
+  }
+  function showSelection(c) {
+    selectUntil = c.selectUntil;
+    var left = Math.max(0, selectUntil - Date.now());
+    orb.hide();
+    note.textContent = c.hint;
+    var cancelHint = document.createElement('span');
+    cancelHint.textContent = 'Tap mic to cancel';
+    note.appendChild(cancelHint);
+    note.className = 'selectField';
+    var progress = document.createElement('i');
+    progress.style.animationDuration = left + 'ms';
+    note.appendChild(progress);
+    fadeCaption = setTimeout(window.LiveCaptions.hide, FOR_CAPTION);
+    timer = setTimeout(close, left);
+    listen();
   }
   function orbFill(c) {
     var config = loadOrbConfig();
@@ -148,19 +200,29 @@
     state = c.state;
     if (state !== 'listening') orbLevel = 0;
     orb.setState(speaking ? 'listening' : c.state === 'error' && c.nothing ? 'noInput' : ORB_STATES[state] || 'idle');
-    if (!orb.visible) orb.show();
+    if (!orb.visible && state !== 'heard') orb.show();
     if (state === 'listening') listen();
     clearTimeout(timer);
     if (c.hold) return;
     // Heard: the orb turns to speaking as it shrinks away, rather than resting in a state close
     // to idle, which can look as if it is still listening.
-    if (state === 'heard') return close();
-    timer = setTimeout(close, state === 'listening' || state === 'recognising' ? FOR_WORK : c.nothing ? FOR_NOTHING : FOR_SHOW);
+    if (state === 'heard') {
+      if (c.selectUntil) return showSelection(c);
+      if (!c.captionSession) return close();
+      // Make room for a simultaneous webOS toast while the final words stay visible.
+      orb.hide();
+      timer = setTimeout(close, FOR_CAPTION);
+      return;
+    }
+    timer = setTimeout(close, duration(c.nothing ? FOR_NOTHING : FOR_SHOW));
   }
   // The words stay out of the launch parameters, which the app manager writes to the system log.
   function heard(c) {
-    bridge = new Bridge();
-    bridge.onservicecallback = function (msg) {
+    var active = bridge = new Bridge();
+    timer = setTimeout(close, FOR_SHOW);
+    active.onservicecallback = function (msg) {
+      if (active !== bridge) return;
+      bridge = null;
       var text = '';
       try {
         var lines = String(JSON.parse(msg).stdoutString || '').trim().split('\n');
@@ -170,31 +232,81 @@
     };
     bridge.call(EXEC, JSON.stringify({command: 'sh ' + CTL + ' heard'}));
   }
-  function show() {
-    var c = params();
+  function display(c) {
+    if (c.state === 'quit') return window.close();
+    if (c.state === 'idle') return;
     if (c.state === 'close') return close();
+    reset();
+    if (typeof c.keyboard === 'boolean') document.body.classList.toggle('keyboard', c.keyboard);
+    if (note) note.className = '';
+    speaking = false;
+    orbLevel = 0;
     // Prepare the card during capture startup and reveal it as soon as the stream supplies audio.
     waitingForMic = c.waitForMic || '';
     document.body.style.visibility = waitingForMic && waitingForMic !== readyMic ? 'hidden' : '';
+    window.LiveCaptions.show(c.look !== 'pill' && c.captionSession, Bridge, METER);
     if (c.look !== 'pill' && window.AIOrb) return orbFill(c);
     if (orb) { orb.destroy(); orb = null; }
+    if (c.selectUntil) {
+      selectUntil = c.selectUntil;
+      fill(c, c.hint, 'Tap mic to cancel');
+      clearTimeout(timer);
+      timer = setTimeout(close, Math.max(0, selectUntil - Date.now()));
+      return listen();
+    }
     if (c.state === 'heard') return heard(c);
     fill(c, c.message || '', c.note || c.hint || '');
   }
+  function show() { display(params()); }
+  function idle() {
+    if (!resident) return window.close();
+    document.body.style.visibility = 'hidden';
+    window.LiveCaptions.clear();
+    text.textContent = '';
+    if (onDemand) {
+      closing = setTimeout(function () { window.close(); }, FOR_REPEAT);
+      return;
+    }
+    if (orb) {
+      orb.destroy();
+      orb = null;
+      note.parentNode.removeChild(note);
+      note = null;
+    }
+  }
   function close() {
-    clearTimeout(timer);
+    reset();
+    window.LiveCaptions.hide();
     state = '';
     waitingForMic = '';
     box.className = '';
-    if (orb && orb.visible) {
+    if (orb) {
       note.textContent = '';
-      orb.hide();
-      if (!demo) setTimeout(function () { if (!state) window.close(); }, ORB_SHRINK);
+      if (orb.visible) orb.hide();
+      if (!demo) closing = setTimeout(idle, ORB_SHRINK);
       return;
     }
-    if (!demo) window.close();
+    if (!demo) idle();
   }
-  setInterval(tick, 50);
+  function connect() {
+    channel = new Bridge();
+    channel.onservicecallback = function (msg) {
+      var update;
+      try { update = JSON.parse(msg); } catch (e) { return; }
+      if (update.returnValue !== true) {
+        resident = false;
+        if (!state) window.close();
+        return;
+      }
+      resident = true;
+      onDemand = !!update.onDemand;
+      document.body.classList.toggle('keyboard', !!update.keyboard);
+      if (update.card) display(update.card);
+    };
+    channel.call(METER, '{"subscribe":true,"overlay":true}');
+  }
+  // Only the optional bar display needs a timer. The orb owns its animation.
+  if (!window.AIOrb || params().look === 'pill') setInterval(tick, 50);
   // Laid out for 1920x1080; in a demo frame, scaled to the frame.
   if (demo) document.documentElement.style.zoom = window.innerWidth / 1920;
   if (!demo) {
@@ -202,6 +314,7 @@
       window.PalmSystem.setWindowProperty('needFocus', 'false');
       window.PalmSystem.setInputRegion(JSON.stringify([{x: 0, y: 0, width: 1, height: 1}]));
     } catch (e) {}
+    try { connect(); } catch (e) { if (params().state === 'idle') window.close(); }
   }
   document.addEventListener('webOSRelaunch', show);
   show();

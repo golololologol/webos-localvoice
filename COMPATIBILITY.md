@@ -1,16 +1,34 @@
 # Compatibility
 
-TVs that people have tried Local Voice on, from the anonymous reports sent from the app's
-**Compatibility** card. Looking for testers: if your TV isn't here, or you have a different
-webOS version, please send a report.
+Local Voice v0.7.0 targets rooted LG webOS TVs with the Homebrew Channel. The app chooses an audio service, a window type and a recognition engine separately. A TV can run Local Voice even when a particular model is unavailable.
 
-A tick means at least one person said Local Voice turned on and got their words right.
-Each column counts the reports that said yes.
+## Device and browser checks
 
-3 reports so far.
+| Platform | Checks for this version | Scope |
+| --- | --- | --- |
+| LG C4, webOS 25 | Installed the IPK, opened the settings and speech models, exercised a cold and a repeat search with the keyboard open, and checked that the overlay process exited after use. | Physical TV. Recorded speech replayed at the microphone socket boundary. |
+| webOS 5.x and 6.x | Chromium 68 and 79 exercised settings, pack selection, delayed hints, captions, keyboard changes and cleanup. | Desktop browser engines with simulated TV APIs. |
+| webOS 22, 23 and 24 | The installer chose the floating window on OS releases 7, 8 and 9. Legacy and split microphone paths passed the service tests. | Mocked system calls. |
+| webOS 26 | The installer requested TopUI and retried with a floating window when installation failed. | Mocked installer only. |
 
-|  | TV | webOS | Reports | Turns on | Orb | Words right | Text boxes | YouTube | After restart | Latest version | Last report |
-|---|---|---|---|---|---|---|---|---|---|---|---|
-| ✅ | OLED55BX6LB | 5.4.3 | 1 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 0.4.4 | 2026-11-09 |
-|  | OLED55C41LA.DEUQLJP | 10.3.1 | 1 | 1/1 | 1/1 | 0/1 | 0/1 | 0/1 | 1/1 | 0.5.1 | 2026-11-14 |
-|  | OLED55C6PUA.ACCQLJD | 11.1.0 | 1 | 1/1 | 0/1 | 0/1 | 0/1 | 0/1 | 0/1 | 0.5.1 | 2026-11-14 |
+Browser versions follow [LG’s web engine table](https://webostv.developer.lge.com/develop/specifications/web-api-and-web-engine). Desktop checks cannot establish whether a specific firmware supports a system service, video plane or window layer. Performance on older physical TVs remains unmeasured.
+
+## Recognition engines
+
+| Component | Check | Result |
+| --- | --- | --- |
+| TinyASR | QEMU on Cortex-A7 and A9 in 32-bit mode, Cortex-A53, A55 and QEMU max in 64-bit mode | The same English, Russian and Ukrainian pack transcribed a recording of “Следующий эпизод” on all five. |
+| Phonon | CPU feature probes under QEMU | Standard builds accepted A7, A53 and A55. The 32-bit build rejected A9 without VFPv4. The dot-product build rejected A53 and accepted A55. |
+| Parakeet and Moonshine runtime | ARM hard-float loader and library checks on A7, A9 and A15 | The executable started. This check did not run either model. |
+| Voice service | Node 8.12 and 12.0 with test-only filesystem and URL adapters | Session, input, delivery, privacy, model and startup tests passed. |
+
+The app checks CPU support and available memory before loading a model. Prefer a TinyASR pack for the languages you speak. Switch off unused languages in that pack if automatic detection chooses the wrong one. Language switches within one phrase can still be missed.
+
+## Checking a TV
+
+1. Choose a model and use **Try it** with the remote microphone button.
+2. With **Live captions** enabled, dictate into a browser search field with its keyboard open. Check the text arrives once.
+3. Repeat with the keyboard dismissed. If the field lost focus, choose the search box when prompted.
+4. Check the next cold start separately from a standby wake. The voice service can start only once Homebrew runs its startup scripts.
+
+The app does not send compatibility reports. If you describe a problem publicly, include the TV model, webOS and app versions, the selected pack and the affected app. Omit serial numbers, account details and private speech.

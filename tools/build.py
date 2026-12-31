@@ -4,11 +4,11 @@
 Downloads the engine and the C libraries into .cache (each pinned to a checksum),
 compiles native/lvengine.c for 32-bit ARM and packs the IPK.
 
-Needs Python 3 and zig (pip install ziglang).
-Usage: tools/build.py [--out dist] [--sources] [--no-phonon]
+Needs Python 3, zig (pip install ziglang) and Rust (see tools/tinyasr_build.py).
+Usage: tools/build.py [--out dist] [--sources] [--no-phonon] [--no-tinyasr]
 
 Also writes the release's manifest to dist, and docs/apps.json, the Homebrew Channel repository
-served from GitHub Pages. The checksum in both is of this build, so publish the IPK of the same
+served from the fork. The checksum in both is of this build, so publish the IPK of the same
 run. --sources copies the source of the bundled GPL and LGPL libraries to dist/sources, to attach
 to the release.
 """
@@ -70,7 +70,7 @@ UBUNTU_LICENCES = {"usr/share/doc/libc6/copyright": "glibc-copyright", "usr/shar
                    "usr/share/common-licenses/LGPL-2.1": "LGPL-2.1", "usr/share/common-licenses/GPL-3": "GPL-3"}
 REPOSITORY = "https://github.com/golololologol/webos-localvoice"
 ICON = "https://raw.githubusercontent.com/golololologol/webos-localvoice/main/app/largeIcon.png"
-PAGES = "https://golololologol.github.io/webos-localvoice/"
+PAGES = "https://raw.githubusercontent.com/golololologol/webos-localvoice/main/docs/"
 SUMMARY = "Speech recognition that runs on the TV, for the remote's microphone button and apps with their own"
 UBUNTU_LIBS = ["ld-linux-armhf.so.3", "libc.so.6", "libm.so.6", "libdl.so.2", "libpthread.so.0", "librt.so.1",
                "libgcc_s.so.1", "libstdc++.so.6"]
@@ -114,7 +114,7 @@ def ubuntu_lib(tar, index, name):
     sys.exit("missing " + name)
 
 
-def runtime_files(phonon=True):
+def runtime_files(phonon=True, tinyasr=True):
     """(path under runtime/, bytes, mode) for the engine and its libraries."""
     exe = 0o755
     files = []
@@ -136,6 +136,9 @@ def runtime_files(phonon=True):
     files.append(("bin/lvengine", compile_engine(dict((f[0], f[1]) for f in files)), exe))
     if phonon:
         files.extend(phonon_files())
+    if tinyasr:
+        import tinyasr_build
+        files.extend(tinyasr_build.runtime_files())
     return files
 
 
@@ -228,7 +231,7 @@ def app_files(folder="app"):
         if p.is_file():
             rel = p.relative_to(base).as_posix()
             data = p.read_bytes()
-            if p.suffix not in (".png", ".woff2"):
+            if p.suffix not in (".png", ".woff2", ".webm"):
                 data = data.replace(b"\r\n", b"\n")
             files.append((rel, data, 0o755 if rel in EXECUTABLE else 0o644))
     return files
@@ -265,18 +268,25 @@ def main():
     parser.add_argument("--sources", action="store_true")
     parser.add_argument("--no-phonon", dest="phonon", action="store_false", help="omit the multilingual engine")
     parser.add_argument("--phonon", dest="phonon", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--no-tinyasr", dest="tinyasr", action="store_false", help="omit the TinyASR engine")
     args = parser.parse_args()
     info = json.loads((ROOT / "app/appinfo.json").read_text())
     version = info["version"]
     card_files = app_files("card") + [("icon.png", (ROOT / "app/icon.png").read_bytes(), 0o644),
                                       ("level.js", (ROOT / "app/level.js").read_bytes(), 0o644)]
+    card_files += [("fonts/" + name, data, mode) for name, data, mode in app_files("app/fonts")]
     # The orb, built in the AI-Orb project and copied into orb/ (see orb/README.md), and its look.
     card_files += [("orb/" + n, (ROOT / "orb" / n).read_bytes(), 0o644) for n in ("ai-orb.js", "orb.config.json", "LICENSE")]
     card, _ = package(CARD, version, card_files, "The status card of Local Voice")
-    files = app_files() + [("runtime/" + n, d, m) for n, d, m in runtime_files(args.phonon)]
+    # webOS fixes the layer at install time. Only the manifest differs.
+    topui = [(name, json.dumps(dict(json.loads(data), defaultWindowType="topui"), indent=2).encode()
+              if name == "appinfo.json" else data, mode) for name, data, mode in card_files]
+    top_card, _ = package(CARD, version, topui, "The status card of Local Voice")
+    files = app_files() + [("runtime/" + n, d, m) for n, d, m in runtime_files(args.phonon, args.tinyasr)]
     files += [("card/card.ipk", card, 0o644), ("card/version", ('"version": "%s"' % version).encode(), 0o644)]
+    files.append(("card/topui.ipk", top_card, 0o644))
     # The card's page as well, for the app's demo mode, which shows it in a frame.
-    files += [("card/" + n, d, m) for n, d, m in card_files if n.endswith((".html", ".css", ".js", ".json"))
+    files += [("card/" + n, d, m) for n, d, m in card_files if n.endswith((".html", ".css", ".js", ".json", ".woff2"))
               and n != "appinfo.json"]
     ipk, size = package(APP, version, files, "Speech recognition that runs on the TV")
     out = Path(args.out)
@@ -292,6 +302,9 @@ def main():
         (out / "sources").mkdir(exist_ok=True)
         for name in LIBRARY_SOURCES:
             shutil.copy(fetch(name), out / "sources")
+        if args.tinyasr:
+            import tinyasr_build
+            tinyasr_build.copy_source(out / "sources")
 
 
 if __name__ == "__main__":

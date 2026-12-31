@@ -9,6 +9,13 @@
 var fs = require('fs'), net = require('net'), path = require('path'), cp = require('child_process');
 var Detector = require('./detector');
 var Models = require('./models');
+var Audio = require('./audio');
+var YouTube = require('./youtube');
+var Preview = require('./previews');
+var Captions = require('./captions');
+var Keyboard = require('./keyboard');
+var Overlay = require('./overlay');
+var correctNames = require('./names');
 
 var NAME = 'com.webos.service.voiceconductor';
 var API = '/usr/share/luna-service2/api-permissions.d/' + NAME + '.api.json';
@@ -40,16 +47,18 @@ var LOW_MEMORY = 'Not enough free memory for voice: close an app and try again';
 var BUTTON = '/var/lib/webosbrew/localvoice.button';  // none or click, if not the default of hold
 var NO_WORDS = '/var/lib/webosbrew/localvoice.nowords';  // there when the card leaves out the words heard
 var TOASTS = '/var/lib/webosbrew/localvoice.toasts';  // there when messages may also show as toasts
+var CAPTIONS = '/var/lib/webosbrew/localvoice.captions';
 var TUNE = RUN + '/tune', TUNED = RUN + '/tuned';    // asks for the next phrase to set it, and the outcome
 var TUNE_WAIT = 60000;
 var APP_ID = 'com.haywire.localvoice';
 var CARD_APP = APP_ID + '.card';
+var captions = new Captions(CARD_APP);
+var overlay = new Overlay(CARD_APP, prepareCard);
+var previews = new Preview();
 var MANAGER = 'luna://com.webos.applicationManager/';
 var IME = 'luna://com.webos.service.ime/';
-var YOUTUBE = 'youtube.leanback.v4';
-// Only part of an address: a whole one replaces the settings that give YouTube its mic button.
-var YOUTUBE_SEARCH = 'launch=voice&vq=';
-var YOUTUBE_ADFREE = path.join(path.dirname(APP), YOUTUBE, 'webOSUserScripts/userScript.js');
+var BROWSER = 'com.webos.app.browser';
+var SELECT_WAIT = 10000;
 // Kodi draws its own keyboard, out of reach of the TV's, and takes text through its own remote
 // control on this port. It answers only while "Allow remote control from applications on this
 // system" is on in Kodi, and only to this TV.
@@ -64,19 +73,20 @@ var HEARD = RUN + '/heard';
 var HEARD_KEEP = 30000;
 var TYPED = RUN + '/typed';  // the same, for the box on this app's own page
 var TAP = 500;              // with click or hold, a shorter press listens until the speaker stops
-var HOLD_WAIT = 250;        // with hold, a press this short never opens the microphone
+var HOLD_WAIT = 250;        // in hold mode, disregard shorter accidental presses
 var FIELD_RETRY = 10000;
 var IME_WAIT = 3000;
 var ENTER_WAIT = 150;       // lets the field take the text before Enter submits it
+var CARD_CLOSE_WAIT = 450; // the card hides before the underlying app can be checked again
 var WINDOW = 3200;          // 0.1 s of 16 kHz 16-bit audio
 var LEVEL_LOG = 25;         // windows whose level is logged when debugging
 var DEVICE_WAIT = 4000;     // how long to retry while the remote wakes
 var STREAM_WAIT = 2000;     // how long a stream may take to open
+var STREAM_STOP_WAIT = 800; // maximum wait for voiceinput to release the microphone
 var SOCKET_WAIT = 6000;     // how long the socket may take to appear
+var AUDIO_WAIT = 2500;      // maximum gap between microphone packets
 var DECODE_WAIT = 25000;
 var MAX_LOG = 1 << 18;
-var TARGET_PEAK = 20000;    // a quiet voice is raised to about this before recognition
-var MAX_GAIN = 8;
 
 // Nothing about what you do is logged unless the debug log is turned on in the app. Then each
 // phrase is logged, with its words, the app it went to and its levels, until the TV restarts or
@@ -104,7 +114,7 @@ function warn(s) { write(s); }
 process.on('uncaughtException', function (e) { warn('uncaught: ' + (e && e.stack || e)); process.exit(1); });
 var palmbus = require('palmbus');
 
-// Optional toasts report text entry, YouTube searches and messages whose card failed to open.
+// Only send status messages to the system notification service, never a transcript.
 function toast(message) {
   if (!fs.existsSync(TOASTS)) return;
   cp.execFile('luna-send', ['-n', '1', '-f', 'luna://com.webos.notification/createToast',
@@ -118,44 +128,72 @@ function toast(message) {
     });
 }
 
-function youtubeRelaunchAvailable() {
-  try {
-    return fs.readFileSync(YOUTUBE_ADFREE, 'utf8').indexOf('t.localvoice.youtubeSearch === true') !== -1;
-  } catch (e) { return false; }
-}
-
 function hang(c) { try { c.cancel(); } catch (e) {} }
 function bus(uri, body, done) {
   var c = handles[0].call(uri, JSON.stringify(body));
-  c.addListener('response', function (msg) {
-    var o = {};
-    try { o = JSON.parse(msg.payload()); } catch (e) {}
-    if (o.returnValue === false) warn(uri.split('/').pop() + ' failed: ' + String(msg.payload()).replace(/\s+/g, ' ').slice(0, 120));
+  var timer = setTimeout(function () { finish({returnValue: false}); }, 4000);
+  function finish(o) {
+    if (!timer) return;
+    clearTimeout(timer);
+    timer = null;
     hang(c);
     if (done) done(o);
+  }
+  c.addListener('response', function (msg) {
+    var o = {returnValue: false};
+    try { o = JSON.parse(msg.payload()); } catch (e) {}
+    if (!o || o.returnValue === false) warn(uri.split('/').pop() + ' failed');
+    finish(o || {returnValue: false});
   });
 }
 
-// The card is a small app of its own, which never takes focus from the app beneath it. A failed
-// launch falls back to a toast, so that a message is never lost.
+// The card installs asynchronously. Check the installed window type, not
+// just the firmware version, before opening anything over a keyboard.
+function cardInstalled() {
+  overlay.onDemand = false;
+  try {
+    var required = JSON.parse('{' + fs.readFileSync(path.join(APP, 'card/version'), 'utf8') + '}');
+    var info = JSON.parse(fs.readFileSync(APP + '.card/appinfo.json', 'utf8'));
+    if (!required.version || info.version !== required.version) return false;
+    overlay.onDemand = info.defaultWindowType === 'topui';
+    return true;
+  } catch (e) { return false; }
+}
+function prepareCard() {
+  if (!cardInstalled()) return;
+  if (overlay.onDemand || current || field || selection || shuttingDown || engine.lowMemory || freeMB() < 150) return false;
+  card('idle');
+}
+
+// The card is a small app of its own. Reuse its window for the entire phrase.
 // nothing marks an error that is only silence (nothing heard or recognised), which the card shows
 // more gently than a fault.
-function card(state, message, hint, nothing, note, waitForMic) {
+function card(state, message, hint, nothing, note, waitForMic, session) {
   var c = {state: state, message: message || '', hint: hint || '', words: !fs.existsSync(NO_WORDS)};
+  if (session && session.captions && state !== 'error') c.captionSession = session.captionSession;
+  if (state === 'heard' && session && session.selectUntil) c.selectUntil = session.selectUntil;
   if (nothing) c.nothing = true;
   if (note) c.note = note;
   if (waitForMic) c.waitForMic = waitForMic;
+  if (overlay.deliver(c)) return;
+  if (overlay.onDemand) c.keyboard = overlay.keyboard;
+  else if (field || overlay.keyboard || (session && session.plain)) {
+    if (c.selectUntil) forgetSelection();
+    return;
+  }
   bus(MANAGER + 'launch', {id: CARD_APP, params: {card: c}}, function (o) {
-    if (o.returnValue === false && message) toast(message);
+    if (o.returnValue === false) overlay.opening = 0;
+    if (session && session.id !== count) return;
+    if (o.returnValue === false && c.selectUntil) forgetSelection();
+    if (o.returnValue === false && message && state !== 'error') toast(message);
   });
 }
-// Any new window closes the on-screen keyboard and leaves the selected text box unable to take
-// text, even after that window has gone. A toast does neither, so a phrase meant for a text box
-// shows a toast and no card. The words appearing in the box say the rest.
+// The text box remains the destination, whether or not its keyboard is visible.
+// Only a mounted floating card or a TopUI card can preserve keyboard focus.
 function status(s, state, message, nothing) {
   if (s.quiet) return;
-  if (!s.plain) card(state, message, '', nothing, waitNote(s, state), state === 'listening' && s.waitForMic ? s.begun : 0);
-  else if (state !== 'recognising') toast(message);
+  if (!s.plain || s.overlay) card(state, message, '', nothing, waitNote(s, state), state === 'listening' && s.waitForMic ? s.begun : 0, s);
+  if (state === 'error' || (s.plain && !s.overlay && state === 'listening')) toast(message);
 }
 // While the model loads: keep holding a held button, or wait for the words.
 function waitNote(s, state) {
@@ -170,9 +208,9 @@ function keep(file, text) {
   clearTimeout(forget[file]);
   forget[file] = setTimeout(function () { try { fs.unlinkSync(file); } catch (e) {} }, HEARD_KEEP);
 }
-function showHeard(text, hint) {
-  keep(HEARD, text);
-  card('heard', '', hint);
+function showHeard(s, text, hint) {
+  if (!s.captions) keep(HEARD, text);
+  card('heard', '', hint, false, '', 0, s);
 }
 
 // Something has hidden voiceinput, which supplies the microphone: usually lifesgoodwithoutspying's
@@ -181,14 +219,19 @@ function showHeard(text, hint) {
 // everything resumes when voiceinput is back.
 var BLOCKED = "Voice is blocked: this TV's microphone service is turned off";
 function blocked() {
-  try { return / \/usr\/sbin\/voiceinput /.test(fs.readFileSync('/proc/mounts', 'utf8')); }
+  try {
+    var mounts = fs.readFileSync('/proc/mounts', 'utf8');
+    return /\/usr\/s?bin\/voiceinput /.test(mounts) ||
+      (fs.existsSync(HIDRAW_SERVICE) && /\/usr\/s?bin\/voiceinput_hidraw /.test(mounts));
+  }
   catch (e) { return false; }
 }
 
 // --- the recogniser ------------------------------------------------------------------------
 
 var engine = {child: null, ready: false, waiting: null, next: null, timer: null, fails: 0, started: 0,
-  waiters: [], unloading: false, idle: null, lowMemory: false, retry: null};
+  waiters: [], unloading: false, switching: false, stopping: false, idle: null, lowMemory: false, retry: null,
+  failedModels: Object.create(null)};
 
 function engineMode() {
   try { return fs.readFileSync(ENGINE_MODE, 'utf8').trim() === 'demand' ? 'demand' : 'always'; } catch (e) { return 'always'; }
@@ -204,9 +247,12 @@ function needMB(model) {
 // Calls back once the model has loaded, or with the reason it did not.
 function whenReady(cb) {
   if (engine.ready) return cb();
-  var done = false, t = null;
-  var w = function (err) { if (!done) { done = true; clearTimeout(t); cb(err); } };
-  t = setTimeout(function () { w(new Error('engine slow')); }, ENGINE_WAIT);
+  var t = setTimeout(function () {
+    var i = engine.waiters.indexOf(w);
+    if (i >= 0) engine.waiters.splice(i, 1);
+    w(new Error('engine slow'));
+  }, ENGINE_WAIT);
+  var w = function (err) { clearTimeout(t); cb(err); };
   engine.waiters.push(w);
 }
 function flushWaiters(err) {
@@ -226,36 +272,59 @@ function scheduleUnload() {
   engine.idle = setTimeout(function () {
     if (!engine.child || engine.waiting || current) return scheduleUnload();
     engine.unloading = true;
-    engine.child.kill();
+    stopEngine();
   }, IDLE_UNLOAD);
 }
 
+// Older installations may contain a manually copied Sherpa model outside
+// the catalogue. Recognise its complete file layout as the native engine does.
+function legacyModelInstalled(id) {
+  function has(file) {
+    try { var info = fs.statSync(path.join(MODELS, id, file)); return info.isFile() && info.size > 0; }
+    catch (e) { return false; }
+  }
+  if (!has('tokens.txt')) return false;
+  if (has('encoder_model.ort')) return has('decoder_model_merged.ort');
+  var suffix = has('encoder.int8.onnx') ? '.int8.onnx' : '-epoch-99-avg-1.int8.onnx';
+  return ['encoder', 'decoder', 'joiner'].every(function (name) { return has(name + suffix); });
+}
 // A model may not fit beside what the TV is running. If the chosen one keeps failing, another that
 // is on the TV takes over, so that voice still works.
-function modelDir() {
+function modelDir(free) {
   var chosen = '', all = [];
   try { chosen = fs.readFileSync(MODEL, 'utf8').trim(); } catch (e) {}
   try {
     all = fs.readdirSync(MODELS).filter(function (id) {
       var m = Models.find(id);
-      if (m && m.engine) return Models.installed(id) && Models.supported(m);
-      return fs.existsSync(path.join(MODELS, id, 'tokens.txt'));
+      return m ? Models.installed(id) && Models.supported(m) : legacyModelInstalled(id);
     });
   } catch (e) {}
-  if (engine.fails < 2 && all.indexOf(chosen) >= 0) return chosen;
-  return all.filter(function (m) { return m !== chosen; })[0] || '';
+  // Only constrain the choice at load time. If nothing fits, retain the
+  // preferred model so the low-memory message reports what it needs.
+  if (free !== undefined) {
+    var fits = all.filter(function (id) { return needMB(id) <= free; });
+    if (fits.length) all = fits;
+  }
+  var preferred = all.indexOf(chosen) >= 0 ? chosen : all[0];
+  if (!preferred || (engine.failedModels[preferred] || 0) < 2) return preferred || '';
+  // Keep the installed preference when it is the only one available.
+  // Otherwise try the least-failed alternative until a model works.
+  return all.reduce(function (best, id) {
+    return (engine.failedModels[id] || 0) < (engine.failedModels[best] || 0) ? id : best;
+  }, preferred);
 }
 function startEngine() {
   if (engine.child) return;
   clearTimeout(engine.retry);
-  var lib = path.join(RUNTIME, 'lib'), model = modelDir();
+  if (engineMode() === 'always') forgetEngineModel();
+  var free = freeMB(), lib = path.join(RUNTIME, 'lib'), model = modelDir(free);
   if (!model) {
     flushWaiters(new Error('no model'));
     return warn('no speech model on the TV');
   }
   // A model that does not fit would take memory from the TV and its apps, or be killed half
   // loaded. Always tries again later; demand tries at the next press.
-  var free = freeMB(), need = needMB(model);
+  var need = needMB(model);
   engine.lowMemory = free < need;
   try {
     if (engine.lowMemory) fs.writeFileSync(LOW, Math.round(free) + ' ' + need);
@@ -274,7 +343,11 @@ function startEngine() {
   var c = cp.spawn(command, args, {stdio: ['pipe', 'pipe', 'pipe']});
   var out = '';
   engine.child = c;
+  engine.model = model;
+  engine.tinyasr = native === 'tinyasr';
+  previews.reset();
   engine.ready = false;
+  engine.stopping = false;
   engine.started = Date.now();
   log('engine starting with ' + model);
   try { fs.writeFileSync(ENGINE_LOADING, String(c.pid)); } catch (e) {}
@@ -286,6 +359,7 @@ function startEngine() {
   });
   c.stdout.setEncoding('utf8');
   c.stdout.on('data', function (d) {
+    if (c !== engine.child || engine.stopping) return;
     out += d;
     var at;
     while ((at = out.indexOf('\n')) >= 0) {
@@ -293,65 +367,102 @@ function startEngine() {
       out = out.slice(at + 1);
       if (line === 'READY') {
         engine.ready = true;
-        engine.fails = 0;
         try { fs.unlinkSync(ENGINE_LOADING); } catch (e) {}
         log('engine ready after ' + (Date.now() - engine.started) + 'ms');
         try { fs.writeFileSync(ENGINE_MODEL, model); } catch (e) {}
         try { fs.writeFileSync(ENGINE_PID, String(c.pid)); } catch (e) {}
         flushWaiters();
+        if (current && current.captions) previews.feed(current, engine);
         if (!engine.waiting && !current) scheduleUnload();
         // A phrase that was waiting shows its stage again, without the note.
-        if (current && !current.closed && (current.state === 'listening' || current.state === 'recognising')) {
+        if (WAIT_NOTES && current && !current.closed && (current.state === 'listening' || current.state === 'recognising')) {
           status(current, current.state, current.state === 'listening' ? 'Listening' : 'Recognising');
         }
       } else if (line.indexOf('TEXT ') === 0) {
+        engine.fails = 0;
+        delete engine.failedModels[model];
         decoded(null, line.slice(5));
+      } else if (line.indexOf('PARTIAL ') === 0) {
+        var partial = previews.reply(line, current);
+        if (partial && current) {
+          var draft = cleanText(partial);
+          if (draft) captions.publish(current.captionSession, draft, false);
+        }
       }
     }
   });
   c.on('error', function (e) { warn('engine failed to start: ' + e); });
   c.on('close', function (code) {
+    if (engine.child !== c) return;
+    var stable = engine.ready && !current && !engine.waiting && Date.now() - engine.started >= ENGINE_WAIT;
     engine.child = null;
     engine.ready = false;
+    engine.stopping = false;
     try { fs.unlinkSync(ENGINE_PID); } catch (e) {}
     try { fs.unlinkSync(ENGINE_LOADING); } catch (e) {}
+    if (engine.switching) {
+      engine.switching = engine.unloading = false;
+      decoded(new Error('model changed'));
+      flushWaiters(new Error('model changed'));
+      return begin();
+    }
     if (engine.unloading) {
       engine.unloading = false;
-      return log('engine unloaded after ' + IDLE_UNLOAD / 60000 + ' minutes unused');
+      log('engine unloaded after ' + IDLE_UNLOAD / 60000 + ' minutes unused');
+      if (current || engine.waiters.length || engineMode() === 'always') startEngine();
+      return;
     }
     warn('engine exited: ' + code);
+    forgetEngineModel();
     decoded(new Error('engine exited'));
     flushWaiters(new Error('engine exited'));
+    if (stable) {
+      engine.fails = 0;
+      delete engine.failedModels[model];
+    }
+    engine.failedModels[model] = (engine.failedModels[model] || 0) + 1;
     if (++engine.fails > 5) return warn('engine gave up');
     // In demand mode the next press loads it again (a new model, if it was changed).
     if (engineMode() === 'always') engine.retry = setTimeout(startEngine, 3000);
     else try { fs.writeFileSync(ENGINE_MODEL, modelDir()); } catch (e) {}
   });
 }
+function stopEngine() {
+  engine.ready = false;
+  engine.stopping = true;
+  if (engine.child) engine.child.kill();
+}
 function decoded(err, text) {
   var cb = engine.waiting, next = engine.next;
   engine.waiting = engine.next = null;
   clearTimeout(engine.timer);
   if (cb) cb(err, text);
-  if (next) decode(next.pcm, next.cb);
-  else if (!current) scheduleUnload();
+  if (next && !next.session.closed) {
+    if (err) next.cb(err);
+    else decode(next.pcm, next.cb, next.session);
+  } else if (!current) scheduleUnload();
 }
 // The engine cannot drop a phrase it has begun, so one that was cancelled finishes unheard and a
 // new one waits for it.
-function decode(pcm, cb) {
+function decode(pcm, cb, s) {
+  if (s.closed) return;
   // A model still loading (on demand, or after a restart) is waited for.
   if (!engine.ready) {
+    if (!engine.child) wake();
     if (!engine.child) return cb(new Error(engine.lowMemory ? 'low memory' : 'engine busy'));
-    return whenReady(function (err) { if (err) cb(err); else decode(pcm, cb); });
+    return whenReady(function (err) {
+      if (s.closed) return;
+      if (err) cb(err); else decode(pcm, cb, s);
+    });
   }
   if (engine.waiting) {
     if (engine.next) engine.next.cb(new Error('replaced'));
-    engine.next = {pcm: pcm, cb: cb};
+    engine.next = {pcm: pcm, cb: cb, session: s};
     return;
   }
   engine.waiting = cb;
   engine.timer = setTimeout(function () {
-    if (engine.child) engine.child.kill();
+    stopEngine();
     decoded(new Error('engine timeout'));
   }, DECODE_WAIT);
   var head = Buffer.alloc(4);
@@ -361,9 +472,13 @@ function decode(pcm, cb) {
 
 // --- one phrase ----------------------------------------------------------------------------
 
-var handles = null, count = 0, current = null;
+var handles = null, count = 0, current = null, lastForeground = null;
+// Only key-up releases the physical button. A finished phrase may still
+// be followed by repeat down events while that key remains pressed.
 var held = false, pressed = 0, holdTimer = null, field = false;
 var watcher = null;
+var micStopping = false, micPending = null;
+var shuttingDown = false;
 
 function speechLevel() {
   try {
@@ -389,7 +504,19 @@ function finishTuning(s) {
 }
 
 // Pages showing how loud the voice is subscribe here. Only the level is sent, never any audio.
-var meters = {};
+var meters = {}, testPage = null;
+// Only the settings page may receive a Try it result. Never put words in
+// the shared level feed or in parameters logged by the application manager.
+function showTestResult(text) {
+  if (testPage) {
+    try {
+      testPage.respond(JSON.stringify({returnValue: true, subscribed: true, result: text}));
+      return true;
+    } catch (e) { testPage = null; }
+  }
+  keep(TYPED, text);
+  return false;
+}
 function meterEvent(o) {
   o.returnValue = true;
   o.subscribed = true;
@@ -398,19 +525,26 @@ function meterEvent(o) {
     try { meters[token].respond(body); } catch (e) { delete meters[token]; }
   });
 }
-function watchMeter(m, h) {
+function watchMeter(m, h, results) {
   // Without this the bus never says that a page has gone.
   h.subscriptionAdd('level', m);
   meters[m.uniqueToken()] = m;
   log('level feed: ' + Object.keys(meters).length + ' watching');
   var first = {returnValue: true, subscribed: true, mean: 0, speechLevel: speechLevel()};
+  var appId;
+  try { appId = m.applicationID(); } catch (e) {}
+  if (results && appId === APP_ID) {
+    testPage = m;
+    first.results = true;
+  }
+  if (appId === CARD_APP) first.selectUntil = selection ? selection.until : 0;
   // A card can finish loading after capture has already started.
   if (current && current.state === 'listening' && current.waitForMic && current.bytes) first.micReady = current.begun;
   m.respond(JSON.stringify(first));
 }
 
 function send(s, o) {
-  if (!s.message) return;
+  if (!s.message || s.replyCancelled) return;
   o.returnValue = true;
   o.subscribed = true;
   o.voiceTicket = s.ticket;
@@ -420,31 +554,60 @@ function send(s, o) {
 // voiceinput only lets the client that started a stream stop it, and otherwise runs to its 10 s
 // timeout and refuses new streams, so both calls go over this service's own bus connection.
 function stopStreaming(why) {
+  micStopping = true;
   var c = handles[0].call(VOICEINPUT + 'stopStreaming', MIC);
+  var done = false;
+  var timer = setTimeout(function () { warn('stopStreaming (' + why + '): no reply'); finish(); }, STREAM_STOP_WAIT);
+  function finish() {
+    if (done) return;
+    done = true;
+    clearTimeout(timer);
+    hang(c);
+    micStopping = false;
+    if (shuttingDown) return process.exit(0);
+    var pending = micPending;
+    micPending = null;
+    if (pending) openMic(pending);
+  }
   c.addListener('response', function (msg) {
     var p = String(msg.payload());
     if (!/"returnValue":\s*true/.test(p)) warn('stopStreaming (' + why + '): ' + p.replace(/\s+/g, ' ').slice(0, 120));
-    hang(c);
+    finish();
   });
 }
 function stopMic(s) {
+  if (s.captions) previews.cancel(s, engine);
   clearTimeout(s.retry);
   clearTimeout(s.connectRetry);
   clearTimeout(s.noReply);
-  if (s.sock) { try { s.sock.destroy(); } catch (e) {} s.sock = null; }
+  clearTimeout(s.audioTimer);
+  if (micPending === s) micPending = null;
+  if (s.sock) {
+    var sock = s.sock;
+    s.sock = null;
+    try { sock.destroy(); } catch (e) {}
+  }
   meterEvent({mean: 0, speechLevel: s.speechLevel});
-  if (s.socketPath && !s.stopped) { s.stopped = true; stopStreaming('session ' + s.id); }
-  if (s.stream) { hang(s.stream); s.stream = null; }
+  if (s.stream) {
+    // A stream can already be running even when its socket reply has not arrived.
+    var stream = s.stream;
+    s.stream = null;
+    stopStreaming('session ' + s.id);
+    hang(stream);
+  }
+  s.socketPath = null;
 }
 function close(s, note) {
   if (s.closed) return;
   s.closed = true;
+  if (s.captions && s.state !== 'done') captions.clear();
+  clearTimeout(s.confirmTimer);
+  if (engine.next && engine.next.session === s) engine.next = null;
   stopMic(s);
   send(s, {event: 'sttEnd'});
   send(s, {event: 'sessionEnd'});
   if (current === s) current = null;
-  held = false;
-  if (!s.keepCard && !s.plain && !s.quiet) card('close');
+  if (!s.keepCard && (!s.plain || s.overlay) && !s.quiet) card('close', '', '', false, '', 0, s);
   log('session ' + s.id + ' closed after ' + (Date.now() - s.begun) + 'ms: ' + note);
   if (!engine.waiting) scheduleUnload();
 }
@@ -454,8 +617,35 @@ function fail(s, message, note) {
   status(s, 'error', message, /^nothing/.test(note));
   close(s, note);
 }
-function openMic(s) {
+function retryMic(s, note) {
   if (s.closed || s.state !== 'listening') return;
+  if (s.retried) return fail(s, 'The microphone is not available', note);
+  s.retried = true;
+  stopMic(s);
+  openMic(s);
+}
+// A sleeping Magic Remote disappears from getDevices. On split HID systems
+// voiceinput returns 10000 until Bluetooth has registered the remote again.
+// No stream was opened, so there is nothing to stop between these attempts.
+function waitForRemote(s) {
+  clearTimeout(s.noReply);
+  var stream = s.stream;
+  s.stream = null;
+  hang(stream);
+  var elapsed = Date.now() - s.begun;
+  if (elapsed >= DEVICE_WAIT) return fail(s, 'The remote did not answer', 'remote not found');
+  if (elapsed >= 800 && !s.wakeHint && !s.quiet) {
+    s.wakeHint = true;
+    toast('Move the Magic Remote to wake it');
+  }
+  s.retry = setTimeout(function () { openMic(s); }, elapsed < 400 ? 100 : 250);
+}
+function openMic(s) {
+  if (shuttingDown || s.closed || s.state !== 'listening') return;
+  // voiceinput permits one stream at a time. Wait for the previous stop, even
+  // when its capture had been cancelled before the first reply.
+  if (micStopping) { micPending = s; return; }
+  if (s.stream) return;
   var l = handles[0].subscribe(VOICEINPUT + 'startStreaming', MIC_SUBSCRIBE);
   var out = '';
   s.stream = l;
@@ -464,207 +654,414 @@ function openMic(s) {
   s.noReply = setTimeout(function () {
     if (s.closed || s.socketPath || s.state !== 'listening') return;
     warn('session ' + s.id + ' no stream: ' + out.replace(/\s+/g, ' ').slice(0, 160));
-    hang(l);
-    s.stream = null;
-    if (s.retried) {
-      // voiceinput does not start on demand, so something stopped it. Say so rather than go quiet.
-      return fail(s, 'The microphone is not available', 'no stream');
-    }
-    s.retried = true;
-    stopStreaming('stale, session ' + s.id);
-    s.retry = setTimeout(function () { openMic(s); }, 400);
+    retryMic(s, 'no stream');
   }, STREAM_WAIT);
   l.addListener('response', function (msg) {
-    if (s.stream !== l || s.socketPath) return;
+    if (s.closed || s.stream !== l || s.socketPath) return;
     out = String(msg.payload());
     if (/Unknown method/.test(out)) {
       // Something else answers for voiceinput: retrying cannot help.
       warn('session ' + s.id + ' no microphone service: ' + out.replace(/\s+/g, ' ').slice(0, 120));
       return fail(s, blocked() ? BLOCKED : 'The microphone is not available', 'no microphone service');
     }
-    if (/fail to find voice device/.test(out)) {
-      out = '';
-      hang(l);
-      s.stream = null;
-      clearTimeout(s.noReply);
-      if (Date.now() - s.begun > DEVICE_WAIT) return fail(s, 'The remote did not answer', 'remote not found');
-      s.retry = setTimeout(function () { openMic(s); }, 300);
-      return;
-    }
+    if (/fail to find voice device/i.test(out)) return waitForRemote(s);
     var reply;
     try { reply = JSON.parse(out); } catch (e) { return; }
+    if (reply && reply.returnValue === false && (reply.errorText || reply.errorCode)) {
+      if (String(reply.errorCode) === '10000' && fs.existsSync(HIDRAW_SERVICE)) return waitForRemote(s);
+      return retryMic(s, 'stream refused');
+    }
     if (!reply || reply.returnValue === false || typeof reply.socketPath !== 'string' ||
         reply.socketPath.charAt(0) !== '/' || reply.socketPath.indexOf('\0') !== -1) return;
     // voiceinput names the local socket for this stream. Its directory and remote ID vary by TV.
     s.socketPath = reply.socketPath;
     clearTimeout(s.noReply);
     log('session ' + s.id + ' microphone socket: ' + s.socketPath);
+    s.audioTimer = setTimeout(function () { audioTimeout(s); }, AUDIO_WAIT);
     connect(s);
   });
 }
+function audioTimeout(s) {
+  if (s.closed || s.state !== 'listening') return;
+  if (!s.bytes) return retryMic(s, 'no audio');
+  var remaining = AUDIO_WAIT - (Date.now() - s.lastAudio);
+  if (remaining > 0) s.audioTimer = setTimeout(function () { audioTimeout(s); }, remaining);
+  else capture(s, 'stream stalled');
+}
 function connect(s) {
   if (s.closed || s.sock || s.state !== 'listening') return;
-  var c = net.connect(s.socketPath);
-  c.on('connect', function () { s.sock = c; });
+  var c = s.sock = net.connect(s.socketPath);
   c.on('error', function () {
-    if (Date.now() - s.begun > SOCKET_WAIT) return close(s, 'socket error');
-    s.connectRetry = setTimeout(function () { connect(s); }, 150);
+    // Node emits close after a socket error. Only that handler may retry.
   });
   c.on('close', function () {
+    if (s.sock !== c || s.closed || s.state !== 'listening') return;
+    s.sock = null;
     // The socket file can outlive a stream: a close before any audio is a stale file.
-    if (s.state === 'listening' && !s.bytes && Date.now() - s.begun < SOCKET_WAIT) {
-      s.sock = null;
+    if (!s.bytes && Date.now() - s.begun < SOCKET_WAIT) {
       s.connectRetry = setTimeout(function () { connect(s); }, 150);
       return;
     }
+    if (!s.bytes) return retryMic(s, 'socket error');
     capture(s, 'stream ended');
   });
   c.on('data', function (d) {
-    if (s.closed || s.state !== 'listening') return;
+    if (s.sock !== c || s.closed || s.state !== 'listening') return;
+    s.lastAudio = Date.now();
     if (!s.bytes && s.waitForMic) meterEvent({micReady: s.begun});
     s.bytes += d.length;
-    s.pending = Buffer.concat([s.pending, d]);
-    while (s.pending.length >= WINDOW) {
-      var w = s.pending.slice(0, WINDOW), sum = 0;
-      s.pending = s.pending.slice(WINDOW);
-      s.windows.push(w);
-      for (var i = 0; i < WINDOW; i += 2) sum += Math.abs(w.readInt16LE(i));
-      var mean = sum / (WINDOW / 2), n = s.windows.length;
-      if (debug() && n <= LEVEL_LOG) {
-        s.levels.push(Math.round(mean));
-        if (n === LEVEL_LOG) log('session ' + s.id + ' levels ' + s.levels.join(' '));
-      }
-      if (n % 2 === 0) send(s, {event: 'sttVoiceLevel', level: Math.min(100, Math.round(mean / 30))});
-      if (n > s.detector.options.guard) {
-        s.means.push(mean);
-        meterEvent({mean: Math.round(mean), speechLevel: s.speechLevel});
-      }
-      var why = s.detector.feed(mean);
+    // Bluetooth packets can split any sample. Accumulate into a single
+    // window without copying the previous packets on every socket read.
+    var before = s.windows.length;
+    for (var offset = 0; offset < d.length;) {
+      var copied = d.copy(s.pending, s.filled, offset, Math.min(d.length, offset + WINDOW - s.filled));
+      s.filled += copied;
+      offset += copied;
+      if (s.filled < WINDOW) break;
+      var why = feedWindow(s);
       // A held button listens until it is let go, however quiet the speaker.
-      if (why === 'time limit' || (why && !(held && !s.message))) return capture(s, why);
+      if (why === 'time limit' || (why && !(held && s.byButton))) return capture(s, why);
     }
+    if (s.captions && before !== s.windows.length) previews.feed(s, engine);
   });
 }
-// Small models hear a soft voice poorly, so it is raised to a normal level first.
-function louder(pcm) {
-  var peak = 1, i;
-  for (i = 0; i < pcm.length; i += 2) peak = Math.max(peak, Math.abs(pcm.readInt16LE(i)));
-  var gain = Math.min(MAX_GAIN, TARGET_PEAK / peak);
-  if (gain <= 1) return pcm;
-  for (i = 0; i < pcm.length; i += 2) pcm.writeInt16LE(Math.round(pcm.readInt16LE(i) * gain), i);
-  log('raised by ' + gain.toFixed(1));
-  return pcm;
+function feedWindow(s) {
+  var window = s.pending;
+  s.pending = Buffer.allocUnsafe(WINDOW);
+  s.filled = 0;
+  var mean = s.filter.process(window);
+  var n = s.windows.push(window);
+  if (n <= LEVEL_LOG && debug()) {
+    s.levels.push(Math.round(mean));
+    if (n === LEVEL_LOG) log('session ' + s.id + ' levels ' + s.levels.join(' '));
+  }
+  if (s.message && n % 2 === 0) send(s, {event: 'sttVoiceLevel', level: Math.min(100, Math.round(mean / 30))});
+  if (n > s.detector.options.guard) {
+    s.means.push(mean);
+    meterEvent({mean: Math.round(mean), speechLevel: s.speechLevel});
+  }
+  return s.detector.feed(mean, engine.tinyasr ? window : null);
+}
+// Small models hear short words poorly if the last, partial 100 ms window
+// is discarded. Keep complete 16-bit samples. Only count 20 ms or more as
+// an extra detector window, so a stray final sample cannot trigger speech.
+function capturedAudio(s, reason) {
+  var tail = s.pending.slice(0, s.filled & ~1);
+  var mean = tail.length ? s.filter.process(tail) : 0;
+  if (tail.length >= 640) {
+    s.detector.feed(mean, engine.tinyasr ? tail : null);
+    s.windows.push(tail);
+    tail = null;
+  }
+  // A held recording can hit the remote's stream limit before key-up.
+  // Its softer opening and ending still belong to the requested phrase.
+  var range = s.detector.range(reason === 'released' || (s.byButton && held));
+  if (!range) return null;
+  var windows = s.windows.slice(range[0], range[1]);
+  if (tail && tail.length && range[1] === s.windows.length) windows.push(tail);
+  s.windows = [];
+  s.pending = null;
+  // The meter skips the startup guard. Align its levels with the retained
+  // windows, leaving the last partial window at the preceding gain.
+  var guard = s.detector.options.guard;
+  var levels = engine.tinyasr ? s.means.slice(range[0] - guard, range[1] - guard) : null;
+  return Audio.prepare(Buffer.concat(windows), levels);
 }
 function capture(s, why) {
   if (s.closed || s.state !== 'listening') return;
+  // Buffered microphone data can arrive and end before a hold is confirmed.
+  // A tap still cancels it. A genuine hold or an app request can use it.
+  if (s.confirmed === false) { s.pendingEnd = why; return; }
   s.state = 'recognising';
   stopMic(s);
-  if (s.means.length) log('session ' + s.id + ' levels ' + JSON.stringify(Detector.summary(s.means)));
+  if (debug() && s.means.length) log('session ' + s.id + ' levels ' + JSON.stringify(Detector.summary(s.means)));
   if (s.tuning) finishTuning(s);
   // Set up from the app's page only measures the phrase: its words are not wanted.
   if (s.tuning && s.quiet) return close(s, 'set up');
-  var range = s.detector.range(why === 'released');
-  if (!range) return s.message ? close(s, 'nothing heard') : fail(s, 'Nothing heard', 'nothing heard');
+  var pcm = capturedAudio(s, why);
+  if (!pcm) return fail(s, 'Nothing heard', 'nothing heard');
   status(s, 'recognising', 'Recognising');
-  var pcm = louder(Buffer.concat(s.windows.slice(range[0], range[1])));
-  s.windows = [];
   var t = Date.now();
   decode(pcm, function (err, text) {
     log('session ' + s.id + ' (' + why + ') ' + (pcm.length / 2 / 16000).toFixed(2) + ' s decoded in ' + (Date.now() - t) + 'ms' +
       (err ? ': ' + err : debug() ? ': ' + JSON.stringify(text) : ''));
     if (s.closed) return;
-    var clean = unrepeat(String(text || '').trim().replace(/[.?!,]+$/, ''));
+    var clean = cleanText(text);
     if (err || !clean) {
-      if (err && err.message === 'low memory' && !s.message) return fail(s, LOW_MEMORY, 'low memory');
-      if (!s.message) return fail(s, 'Nothing recognised', err ? 'recognition failed' : 'nothing recognised');
-      return close(s, err ? 'recognition failed' : 'nothing recognised');
+      if (err && err.message === 'low memory') return fail(s, LOW_MEMORY, 'low memory');
+      return fail(s, err ? 'Speech recognition failed' : 'Nothing recognised', err ? 'recognition failed' : 'nothing recognised');
     }
     s.state = 'done';
+    if (s.captions) captions.publish(s.captionSession, clean, true);
     if (s.message) {
+      if (s.captions) {
+        s.keepCard = true;
+        showHeard(s, clean, '');
+      }
+      appResult(s);
       send(s, {event: 'sttResult', text: [clean]});
       return close(s, 'ok');
     }
-    s.keepCard = true;
-    deliver(clean);
+    if (s.overlay && s.captions) card('heard', '', '', false, '', 0, s);
+    s.keepCard = !s.plain || s.captions;
+    deliver(s, clean);
     close(s, 'ok');
-  });
+  }, s);
 }
-// The smaller models sometimes run on, repeating a short phrase many times ("settings settings
-// settings ..."). A phrase of two to four words said four or more times in a row becomes one, and
-// so does a single word said three or more times: the model repeats short words most, and a word
-// truly said three times ("no no no") is rarer than that.
+// Quotation marks can turn a spoken title into an exact-match search. Apply
+// the same normalization before showing words and before any app receives them.
+function cleanText(text) {
+  // Don't join the title to a neighbouring word when the model omitted a space.
+  var plain = String(text || '')
+    .replace(/([a-zа-яё0-9])["«»‹›“”„‟❝❞＂]+(?=[a-zа-яё0-9])/gi, '$1 ')
+    .replace(/["'`«»‹›‘’‚‛“”„‟❛❜❝❞＂＇「」『』〝〞〟]/g, '')
+    .replace(/\s+/g, ' ').trim().replace(/[.?!,]+$/, '').trim();
+  return unrepeat(correctNames(plain));
+}
+// Smaller models can loop on one to four words. Keep three repetitions
+// intact for titles such as "Bye Bye Bye", but collapse longer loops.
 function unrepeat(text) {
-  return text
-    .replace(/(^|\s)((?:\S+\s+){1,3}?\S+)(?:\s+\2){3,}(?=\s|$)/gi, '$1$2')
-    .replace(/(^|\s)(\S+)(?:\s+\2){2,}(?=\s|$)/gi, '$1$2');
+  return text.replace(/(^|\s)((?:\S+\s+){0,3}?\S+)(?:\s+\2){3,}(?=\s|$)/gi, '$1$2');
 }
-// Text from the remote's button has no app waiting for it. YouTube's search box is its own page
-// rather than a text field, so it takes the phrase as a search when launched with one.
-function deliver(text) {
-  if (field) {
-    log('typing into the selected field');
-    ime('insertText', {text: text, replace: false});
-    setTimeout(function () { ime('sendEnterKey', {}); }, ENTER_WAIT);
-    return;
+// Resolve the target while listening. The floating card can itself be reported
+// as foreground, and a user may switch apps while recognition is running.
+function rememberTarget(s) {
+  if (s.quiet) return;
+  s.focus = focusGeneration;
+  s.targetPending = true;
+  function ready() {
+    s.targetPending = false;
+    var pending = s.targetReady;
+    s.targetReady = null;
+    if (pending && s.id === count) pending();
   }
   bus(MANAGER + 'getForegroundAppInfo', {}, function (o) {
-    if (o.appId === YOUTUBE) {
-      log('searching on YouTube');
-      showHeard(text, '');
-      var query = YOUTUBE_SEARCH + encodeURIComponent(text);
-      // WAM can reload a hosted app before it sees a contentTarget. AdFree also accepts target
-      // for cold launches and can use webOSRelaunch to search within the running page.
-      var params = youtubeRelaunchAvailable() ?
-        {target: query, localvoice: {youtubeSearch: true}} : {contentTarget: query};
-      bus(MANAGER + 'launch', {id: YOUTUBE, params: params}, function (reply) {
-        if (reply.returnValue) toast('Searching YouTube');
-      });
-      return;
+    if (s.id !== count || (s.closed && s.state !== 'done')) return ready();
+    if (o.appId && o.returnValue !== false && o.appId !== CARD_APP) {
+      s.target = lastForeground = o.appId;
+    } else if (o.appId === CARD_APP && lastForeground) {
+      // A previous result's card may still be visible when the next phrase
+      // starts. Accept its underlying app only if it is seen again.
+      s.target = lastForeground;
+      s.targetInherited = true;
     }
-    if (o.appId === KODI) return kodi(text);
-    if (o.appId === APP_ID) {
-      keep(TYPED, text);
-      return showHeard(text, '');
+    if (!s.message && s.target === YouTube.STOCK) {
+      return bus(MANAGER + 'getAppInfo', {id: s.target}, function (info) { s.info = info.appInfo; ready(); });
     }
-    log('no field selected in ' + o.appId);
-    showHeard(text, 'No text box is selected');
+    ready();
   });
 }
-function start(m) {
-  if (current) { current.keepCard = true; close(current, 'replaced by a new request'); }
-  count++;
+function appResult(s) {
+  if (s.quiet) return;
+  toast(YouTube.isYouTube(s.target) ? 'Searching YouTube' : 'Voice input recognised');
+}
+function searchYouTube(s, id, text) {
+  var params = YouTube.search(id, text, s.info);
+  bus(MANAGER + 'launch', {id: id, params: params}, function (reply) {
+    if (s.id !== count) return;
+    if (reply.returnValue) toast('Searching YouTube');
+    else toast('YouTube could not open the search');
+  });
+}
+function typeText(s, text) {
+  ime('insertText', {text: text, replace: false}, function (ok) {
+    if (s.id !== count) return;
+    if (!ok) return toast('The text box did not accept voice input');
+    toast('Text entered');
+    setTimeout(function () {
+      if (s.id !== count || !field || s.focus !== focusGeneration) return;
+      bus(MANAGER + 'getForegroundAppInfo', {}, function (o) {
+        if (s.id === count && field && s.focus === focusGeneration &&
+            o.returnValue !== false && o.appId === s.target) ime('sendEnterKey', {});
+      });
+    }, ENTER_WAIT);
+  });
+}
+// A page without an active input cannot receive insertText, even if the
+// browser reports success. Keep one phrase in memory for the next click.
+// The foreground subscription also catches leaving and returning to the
+// browser before the click. No URL, page content or browser history is read.
+var selection = null;
+function forgetSelection() {
+  var old = selection;
+  if (!old) return;
+  selection = null;
+  clearTimeout(old.timer);
+  hang(old.watch);
+  meterEvent({selectUntil: 0});
+}
+function waitForSearch(s, text) {
+  if (!watcher || field || s.focus !== focusGeneration) return showHeard(s, text, '');
+  var watch;
+  try { watch = handles[0].subscribe(MANAGER + 'getForegroundAppInfo', '{"subscribe":true}'); }
+  catch (e) { return showHeard(s, text, 'Select a text box first'); }
+  s.selectUntil = Date.now() + SELECT_WAIT;
+  var pending = selection = {id: s.id, text: text, until: s.selectUntil, watch: watch,
+    timer: setTimeout(forgetSelection, SELECT_WAIT)};
+  watch.addListener('response', function (msg) {
+    if (selection !== pending) return;
+    var o;
+    try { o = JSON.parse(msg.payload()); } catch (e) {}
+    if (!o || o.returnValue === false || o.subscribed === false ||
+        (o.appId !== BROWSER && o.appId !== CARD_APP)) forgetSelection();
+    else if (o.appId === BROWSER) {
+      pending.ready = true;
+      if (pending.focus !== undefined) submitSelection(pending);
+    }
+  });
+  // The prompt needs no copy of the phrase on disk when captions are off.
+  card('heard', '', 'Select search box', false, '', 0, s);
+}
+function selected(widget) {
+  var pending = selection;
+  if (!pending) return;
+  if (pending.focus !== undefined || !Keyboard.searchField(widget)) return forgetSelection();
+  // A fast click can arrive before the first foreground subscription reply.
+  pending.focus = focusGeneration;
+  if (pending.ready) submitSelection(pending);
+}
+function submitSelection(pending) {
+  forgetSelection();
+  if (Date.now() >= pending.until) return;
+  deliver({id: pending.id, plain: true, focus: pending.focus, target: BROWSER}, pending.text);
+}
+function deliver(s, text, retry) {
+  if (s.id !== count) return;
+  if (s.targetPending) {
+    s.targetReady = function () { deliver(s, text); };
+    return;
+  }
+  if (!s.target) {
+    if (!s.plain) card('close');
+    return toast('Voice input lost focus');
+  }
+  bus(MANAGER + 'getForegroundAppInfo', {}, function (o) {
+    if (s.id !== count) return;
+    if (!retry && s.targetInherited && o.appId === CARD_APP && !s.plain) {
+      // Repeated commands can see the previous card and their own card
+      // instead of the app. Give the panel time to reveal its underlying app.
+      card('close');
+      setTimeout(function () { deliver(s, text, true); }, CARD_CLOSE_WAIT);
+      return;
+    }
+    var id = o.appId === CARD_APP && !s.targetInherited ? s.target : o.appId;
+    if (o.returnValue === false || id !== s.target) {
+      if (!s.plain) card('close');
+      return toast('Voice input lost focus');
+    }
+    if (s.plain && (!field || privateField || s.focus !== focusGeneration)) return toast('The text box lost focus');
+    if (YouTube.isYouTube(id)) {
+      if (!s.plain) showHeard(s, text, '');
+      return searchYouTube(s, id, text);
+    }
+    if (s.plain) return typeText(s, text);
+    if (id === BROWSER) return waitForSearch(s, text);
+    if (id === KODI) return kodi(text, s);
+    if (id === APP_ID) {
+      var inline = showTestResult(text);
+      toast('Voice input recognised');
+      if (inline && s.captions) return card('close');
+      return showHeard(s, text, '');
+    }
+    toast('No text box is selected');
+    showHeard(s, text, 'No text box is selected');
+  });
+}
+function registerRecognition(s, m, h) {
+  if (m && h && ((m.isSubscription && m.isSubscription()) || /"subscribe"\s*:\s*true/.test(String(m.payload())))) {
+    try { h.subscriptionAdd(m.uniqueToken(), m); } catch (e) { warn('recognition subscription: ' + e); }
+  }
+  s.message = m;
+  s.handle = h;
+  send(s, {event: 'registered'});
+  send(s, {event: 'sttStart'});
+  // An explicit Web Speech request confirms the interaction even when its
+  // accompanying hardware press has yet to reach the hold threshold.
+  if (m && s.confirmed === false) confirmHold(s);
+}
+function confirmHold(s) {
+  clearTimeout(s.confirmTimer);
+  if (s.closed || s.state !== 'listening' || s.confirmed !== false) return;
+  s.confirmed = true;
+  if (s.plain && !s.overlay) status(s, 'listening', 'Listening');
+  if (s.pendingEnd) capture(s, s.pendingEnd);
+  else if (s.captions) previews.feed(s, engine);
+}
+function start(m, h, earlyHold) {
+  if (shuttingDown) return;
+  forgetSelection();
+  if (!m && privateField) return toast('Voice input is off for private fields');
   // This app's own page can ask for a phrase with no orb or toast: {"localvoice": {"quiet": true}}.
   var quiet = false;
   try { quiet = !!(m && JSON.parse(m.payload()).localvoice.quiet); } catch (e) {}
-  var hidrawRemote = !m && fs.existsSync(HIDRAW_SERVICE);
-  var s = current = {id: count, message: m, quiet: quiet, keepCard: false, plain: field, ticket: 'localvoice' + count, begun: Date.now(), state: 'listening',
-    speechLevel: speechLevel(), tuning: tuneAsked(), means: [], windows: [], pending: Buffer.alloc(0), levels: [], bytes: 0, closed: false,
-    sock: null, stream: null, socketPath: null, stopped: false, retried: false, waitForMic: hidrawRemote && !field};
+  // Some apps open Web Speech in response to the remote button. Hand the ongoing
+  // phrase to that request so the microphone stays open and the first words survive.
+  if (m && !quiet && held && current && !current.message && !current.tuning &&
+      current.state === 'listening' && Date.now() - current.begun < DEVICE_WAIT) {
+    return registerRecognition(current, m, h);
+  }
+  if (current) { current.keepCard = true; close(current, 'replaced by a new request'); }
+  count++;
+  var hidrawRemote = fs.existsSync(HIDRAW_SERVICE);
+  var s = current = {id: count, message: m, handle: h, byButton: !m || (held && Date.now() - pressed < DEVICE_WAIT), quiet: quiet, keepCard: false, plain: field, ticket: 'localvoice' + count, begun: Date.now(), state: 'listening',
+    speechLevel: speechLevel(), tuning: tuneAsked(), means: [], windows: [], levels: [], bytes: 0, closed: false,
+    pending: Buffer.allocUnsafe(WINDOW), filled: 0, filter: new Audio.Filter(),
+    sock: null, stream: null, socketPath: null, retried: false, waitForMic: hidrawRemote && !quiet && !field,
+    shortHold: !!earlyHold, confirmed: !earlyHold};
+  if (!overlay.onDemand && !overlay.ready()) cardInstalled();
+  s.overlay = s.plain && !privateField && !s.quiet && (overlay.ready() || overlay.onDemand);
+  if (s.overlay) s.waitForMic = hidrawRemote;
+  s.captions = !s.quiet && (!s.plain || s.overlay) && !s.tuning && fs.existsSync(CAPTIONS);
+  s.captionSession = s.captions ? t0 + '-' + s.id : null;
+  captions.begin(s.captionSession);
   // The split HID capture service can deliver speech in the first window. Keep the startup
-  // noise guard for the legacy service and app-driven recognition.
+  // noise guard for the legacy service.
   s.detector = new Detector({speechLevel: s.speechLevel, guard: hidrawRemote ? 0 : Detector.GUARD});
-  send(s, {event: 'registered'});
-  send(s, {event: 'sttStart'});
+  registerRecognition(s, m, h);
   if (blocked()) return fail(s, BLOCKED, 'blocked');
-  if (!modelDir()) return fail(s, 'Open Local Voice to download a speech model', 'no model');
   // The phrase is heard while the model loads, and recognised once it has. Set up from the app's
   // page needs no model.
   if (s.tuning && s.quiet) {
     log('session ' + s.id + ' is set up');
   } else if (!engine.ready) {
+    if (!modelDir()) return fail(s, 'Open Local Voice to download a speech model', 'no model');
     wake();
     if (!engine.child) return fail(s, engine.lowMemory ? LOW_MEMORY : 'Voice is starting, try again in a moment', engine.lowMemory ? 'low memory' : 'engine not ready');
     log('session ' + s.id + ' waits for the model');
   } else {
     clearTimeout(engine.idle);
   }
+  if (earlyHold) {
+    // Warm up the HID microphone and the hidden card while the press is being
+    // confirmed. The first PCM received still belongs to this phrase.
+    s.confirmTimer = setTimeout(function () { confirmHold(s); }, Math.max(0, HOLD_WAIT - (Date.now() - pressed)));
+  }
   openMic(s);
-  status(s, 'listening', 'Listening');
+  rememberTarget(s);
+  if (!earlyHold || !s.plain || s.overlay) status(s, 'listening', 'Listening');
+}
+function sender(m) {
+  try { if (m.applicationID()) return m.applicationID(); } catch (e) {}
+  try { return m.senderServiceName(); } catch (e) { return ''; }
 }
 function cancel(m) {
   var ticket = '';
   try { ticket = JSON.parse(m.payload()).voiceTicket || ''; } catch (e) {}
-  if (current && current.state !== 'done' && (!ticket || ticket === current.ticket)) close(current, 'cancelled');
+  if (!current || current.state === 'done') return;
+  var from = sender(m);
+  if (ticket ? ticket === current.ticket :
+      current.message && from && from === sender(current.message)) close(current, 'cancelled');
+}
+function subscriptionCancelled(m, h) {
+  var token = m.uniqueToken();
+  delete meters[token];
+  if (testPage && testPage.uniqueToken() === token) testPage = null;
+  captions.cancel(token);
+  overlay.cancel(token);
+  if (current && current.message && current.handle === h && current.message.uniqueToken() === token) {
+    current.replyCancelled = true;
+    close(current, 'subscription cancelled');
+  }
 }
 
 function buttonMode() {
@@ -678,8 +1075,44 @@ function buttonMode() {
 // With click or hold, a tap also listens, until the speaker stops. A press while a phrase is being
 // listened to or recognised cancels it, so nothing is typed, and if held it starts a new one.
 // With none it is ignored, and apps can still use their own microphone buttons.
-function startIfHeld() {
+function startIfHeld(mode) {
+  if (mode === 'hold' && fs.existsSync(HIDRAW_SERVICE)) return start(null, null, true);
   holdTimer = setTimeout(function () { if (held && !current) start(null); }, HOLD_WAIT);
+}
+function buttonDown(mode) {
+  // A disconnected remote can lose its release event. Do not stay latched forever.
+  if (held && Date.now() - pressed < 12000) return;
+  held = true;
+  pressed = Date.now();
+  if (selection) {
+    // A tap dismisses the prompt in both button modes. Don't reopen the
+    // microphone unless the user keeps holding for a new phrase.
+    forgetSelection();
+    holdTimer = setTimeout(function () { if (held && !current) start(null); }, HOLD_WAIT);
+    return;
+  }
+  if (current && current.message && current.state === 'listening') {
+    current.byButton = true;
+    return;
+  }
+  if (current && (current.state === 'listening' || current.state === 'recognising')) {
+    close(current, 'cancelled with the button');
+    return startIfHeld(mode);
+  }
+  if (mode === 'hold') return startIfHeld(mode);
+  if (!current) start(null);
+}
+function buttonUp(mode) {
+  if (!held) return;
+  held = false;
+  clearTimeout(holdTimer);
+  var s = current, duration = Date.now() - pressed;
+  if (!s || !s.byButton || s.state !== 'listening') return;
+  if (mode === 'hold' && duration < HOLD_WAIT) {
+    if (s.message) return; // the app's mic still listens until silence
+    if (s.shortHold) return close(s, 'short press');
+  }
+  if (mode === 'hold' || duration >= TAP) capture(s, 'released');
 }
 function keyEvent(m) {
   var event = '';
@@ -688,43 +1121,33 @@ function keyEvent(m) {
   log('mic button ' + event + ' (' + mode + ')');
   if (mode === 'none') {
     held = false;
+    clearTimeout(holdTimer);
     return;
   }
-  if (event === 'down') {
-    if (held) return;
-    held = true;
-    pressed = Date.now();
-    var s = current;
-    if (s && !s.message && (s.state === 'listening' || s.state === 'recognising')) {
-      close(s, 'cancelled with the button');
-      held = true;
-      return startIfHeld();
-    }
-    if (mode === 'hold') return startIfHeld();
-    if (!current) start(null);
-  } else if (event === 'up') {
-    held = false;
-    clearTimeout(holdTimer);
-    if (current && !current.message && current.state === 'listening' && (mode === 'hold' || Date.now() - pressed >= TAP)) capture(current, 'released');
-  }
+  if (event === 'down') buttonDown(mode);
+  else if (event === 'up') buttonUp(mode);
 }
 
 // The input service stays silent towards this service's bus name, whose permissions LG's service
 // never needed, so these calls go through luna-send, which it does answer.
 // Types into Kodi's keyboard, leaving it open to check or change before choosing Done. With no
 // keyboard open the text would go nowhere, so Kodi is asked which window is showing first.
-function kodi(text) {
+function kodi(text, session) {
+  var sessionId = session.id;
   var sock = net.connect(KODI_PORT, '127.0.0.1'), buf = '', asked = 0, finished = false;
   function call(method, params) {
     asked++;
     sock.write(JSON.stringify({jsonrpc: '2.0', id: asked, method: method, params: params}));
   }
-  function end(hint) {
+  function end(hint, lostFocus) {
     if (finished) return;
     finished = true;
     clearTimeout(timer);
     sock.destroy();
-    showHeard(text, hint);
+    if (sessionId !== count) return;
+    toast(hint || 'Text entered in Kodi');
+    if (lostFocus) return card('close');
+    showHeard(session, text, hint);
   }
   var timer = setTimeout(function () { log('Kodi did not answer'); end(KODI_OFF); }, KODI_WAIT);
   sock.on('connect', function () {
@@ -755,6 +1178,7 @@ function kodi(text) {
     return null;
   }
   function answer(o) {
+    if (sessionId !== count) return end('');
     if (o.id === 1) {
       var w = o.result && o.result.currentwindow || {};
       if (KODI_KEYBOARDS.indexOf(w.id) < 0) {
@@ -762,10 +1186,16 @@ function kodi(text) {
         return end('No text box is selected');
       }
       log('typing into Kodi');
-      return call('Input.SendText', {text: text, done: false});
+      return bus(MANAGER + 'getForegroundAppInfo', {}, function (reply) {
+        if (finished || sessionId !== count) return;
+        if (reply.returnValue === false || (reply.appId !== KODI && reply.appId !== CARD_APP)) {
+          return end('Voice input lost focus', true);
+        }
+        call('Input.SendText', {text: text, done: false});
+      });
     }
     if (o.id === 2) {
-      if (o.error) warn('Kodi refused the text: ' + JSON.stringify(o.error).slice(0, 120));
+      if (o.error) warn('Kodi refused the text');
       // The card shows the words, which also ends its Recognising.
       end(o.error ? 'Kodi did not take the text' : '');
     }
@@ -775,40 +1205,65 @@ function kodi(text) {
     end(KODI_OFF);
   });
 }
-function ime(method, body) {
-  cp.execFile('luna-send', ['-n', '1', IME + method, JSON.stringify(body)], {timeout: IME_WAIT}, function () {});
+function ime(method, body, done) {
+  cp.execFile('luna-send', ['-n', '1', IME + method, JSON.stringify(body)], {timeout: IME_WAIT}, function (err, out) {
+    if (!done) return;
+    var ok = false;
+    try { ok = !err && JSON.parse(out).returnValue === true; } catch (e) {}
+    done(ok);
+  });
 }
+var focusGeneration = 0, privateField = false;
 // Which text box is selected, if any. The answer only comes when it changes, so stay subscribed.
 function watchField() {
   var c = watcher = cp.spawn('luna-send', ['-i', IME + 'registerRemoteKeyboard', '{"subscribe":true}'], {stdio: ['ignore', 'pipe', 'ignore']});
-  var out = '';
-  // luna-send prints each reply over several lines, so only the field that matters is looked for.
-  c.stdout.on('data', function (d) {
-    out += d;
-    var last = out.lastIndexOf('"focus"');
-    if (last < 0 || !/true|false/.test(out.slice(last))) return;
-    var now = /"focus":\s*true/.test(out.slice(last));
-    out = '';
-    if (now !== field) {
-      field = now;
-      log(field ? 'text box selected' : 'text box left');
-    }
+  Keyboard.watch(c.stdout, function (widget, changed) {
+    if (watcher !== c) return;
+    var hidden = !!Keyboard.privateField(widget);
+    if (!changed && !!widget === field && hidden === privateField) return;
+    focusGeneration++;
+    field = !!widget;
+    privateField = hidden;
+    if (hidden && current && !current.quiet) close(current, 'private field selected');
+    if (!field) overlay.prepare();
+    log(field ? 'text box selected' : 'text box left');
+    selected(widget);
   });
   c.on('error', function (e) { warn('text box watch: ' + e); });
   c.on('close', function () {
+    if (watcher !== c) return;
+    watcher = null;
+    forgetSelection();
+    privateField = false;
+    focusGeneration++;
     field = false;
     setTimeout(watchField, FIELD_RETRY);
   });
 }
-function endWatch() { if (watcher) watcher.kill(); }
-process.on('exit', endWatch);
-process.on('SIGTERM', function () { process.exit(0); });
+process.on('exit', function () {
+  if (watcher) watcher.kill();
+  if (engine.child) engine.child.kill();
+  forgetEngineModel();
+});
+process.on('SIGTERM', function () {
+  shuttingDown = true;
+  overlay.send({state: 'quit'});
+  if (current) close(current, 'service stopping');
+  if (!micStopping) process.exit(0);
+});
+function forgetEngineModel() {
+  try { fs.unlinkSync(ENGINE_MODEL); } catch (e) {}
+}
 // models.js sends this when the chosen model changes.
 process.on('SIGUSR2', function () {
   engine.fails = 0;
-  try { fs.unlinkSync(ENGINE_MODEL); } catch (e) {}
-  if (engine.child) engine.child.kill();
-  begin();
+  engine.failedModels = Object.create(null);
+  forgetEngineModel();
+  if (current) close(current, 'model changed');
+  if (engine.child) {
+    engine.switching = true;
+    stopEngine();
+  } else begin();
 });
 // ctl.sh sends this when the performance setting changes.
 process.on('SIGUSR1', function () {
@@ -819,6 +1274,7 @@ process.on('SIGUSR1', function () {
 // a press, or unloads it after a while if it is loaded.
 function begin() {
   if (engineMode() === 'always') return wake();
+  clearTimeout(engine.retry);
   if (!engine.ready) try { fs.writeFileSync(ENGINE_MODEL, modelDir()); } catch (e) {}
   scheduleUnload();
 }
@@ -827,11 +1283,25 @@ function begin() {
 
 function request(m, h) {
   var method = m.method();
-  if (method === 'recognizeVoiceWithDetails' || method === 'recognizeVoice') return start(m);
-  if (method === 'getVoiceUiEvents' && /"subscribe"\s*:\s*true/.test(String(m.payload()))) return watchMeter(m, h);
+  if (method === 'recognizeVoiceWithDetails' || method === 'recognizeVoice') return start(m, h);
+  if (method === 'getVoiceUiEvents') {
+    var options;
+    try { options = JSON.parse(m.payload()); } catch (e) {}
+    if (options && options.subscribe === true) {
+      if (options.captions === true) return captions.watch(m, h, options.captionSession);
+      if (options.overlay === true) return overlay.watch(m, h);
+      return watchMeter(m, h, options.results === true);
+    }
+  }
   if (method === 'cancelRecognition') cancel(m);
   if (method === 'setInputEvent') keyEvent(m);
-  if (method === 'getSupportedLanguages') return m.respond(JSON.stringify({returnValue: true, voiceEngines: {}, voiceLanguages: {}}));
+  if (method === 'getSupportedLanguages') {
+    var query;
+    try { query = JSON.parse(m.payload()); } catch (e) {}
+    var model = engine.child && engine.model || modelDir();
+    return m.respond(JSON.stringify({returnValue: true, voiceEngines: {},
+      voiceLanguages: Models.voiceLanguages(model, query && query.languageCodes)}));
+  }
   var o = {returnValue: true};
   if (/"subscribe"\s*:\s*true/.test(String(m.payload()))) o.subscribed = true;
   m.respond(JSON.stringify(o));
@@ -853,24 +1323,29 @@ methods['/interactor'] = methods['/interactor'] || {};
 
 var tries = 0;
 function take() {
+  var opened = [];
   try {
     // Handle(name, false) is the private bus and Handle(name, true) the public one.
     handles = [false, true].map(function (isPublic) {
       var h = new palmbus.Handle(NAME, isPublic);
+      opened.push(h);
       Object.keys(methods).forEach(function (c) {
         Object.keys(methods[c]).forEach(function (n) { h.registerMethod(c, n); });
       });
       h.addListener('request', function (m) { request(m, h); });
-      h.addListener('cancel', function (m) { delete meters[m.uniqueToken()]; });
+      h.addListener('cancel', function (m) { subscriptionCancelled(m, h); });
       return h;
     });
     log('name taken after ' + tries + ' retries');
     watchField();
+    cardInstalled();
+    overlay.start(handles[0]);
   } catch (e) {
+    opened.forEach(function (h) { try { h.unregister(); } catch (ignored) {} });
     if (++tries > 40) { warn('gave up on the name: ' + e); process.exit(1); }
     setTimeout(take, 1000);
   }
 }
-begin();
 take();
+begin();
 setInterval(function () { return handles; }, 0x7fffffff);

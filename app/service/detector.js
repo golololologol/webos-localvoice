@@ -44,14 +44,62 @@ function Detector(options) {
   this.first = -1;
   this.quiet = 0;
   this.recent = [];
+  this.shortSpeech = false;
 }
 
-// Takes the next window's mean level. Answers why the capture is over, or '' to carry on.
-Detector.prototype.feed = function (mean) {
+// 50 ms of voiced speech often contains several repetitions of the same
+// waveform. Compare it with delayed copies at pitch periods from 74 to 400
+// Hz. Normalizing by both blocks' energy makes the test level independent.
+function periodic(samples) {
+  for (var lag = 10; lag <= 54; lag++) {
+    var match = 0, power = 0;
+    for (var i = lag; i < samples.length; i++) {
+      var a = samples[i], b = samples[i - lag];
+      match += a * b;
+      power += a * a + b * b;
+    }
+    if (2 * match > .54 * power) return true;
+  }
+  return false;
+}
+
+// Sum groups of four 16 kHz samples, then take first differences at 4 kHz.
+// Ignore blocks dominated by DC or low-frequency hum. Never alter the PCM.
+function voiced(pcm, values) {
+  for (var start = 0; start + 1600 <= pcm.length; start += 1600) {
+    var last = 0, energy = 0, raw = 0;
+    for (var i = 0; i < 200; i++) {
+      var at = start + i * 8;
+      var x = pcm.readInt16LE(at) + pcm.readInt16LE(at + 2) +
+              pcm.readInt16LE(at + 4) + pcm.readInt16LE(at + 6);
+      if (i) {
+        values[i - 1] = x - last;
+        energy += (x - last) * (x - last);
+      }
+      raw += x * x;
+      last = x;
+    }
+    if (energy > raw * .04 && periodic(values)) return true;
+  }
+  return false;
+}
+
+// TinyASR supplies PCM as well as a mean because it checks actual speech
+// again before decoding. Keep the existing level gate for other engines.
+Detector.prototype.feed = function (mean, pcm) {
   var o = this.options;
   this.count++;
   var loud = mean > o.speechLevel && this.count > o.guard;
   var kept = this.first >= 0 && mean > o.speechLevel * o.keepShare;
+  // Consult pitch only when level alone would reject this window. A lower
+  // bound keeps the speech setting useful even in a very quiet room.
+  if (!loud && !kept && pcm && this.count > o.guard && mean > Math.max(6, o.speechLevel / 12)) {
+    if (!this.pitch) this.pitch = new Int32Array(199);
+    loud = voiced(pcm, this.pitch);
+  }
+  // Two consecutive loud windows can be a short command such as "yes". Only trust
+  // this weaker evidence if the speaker explicitly ends capture.
+  if (loud && this.recent[this.recent.length - 1]) this.shortSpeech = true;
   this.recent.push(loud ? 1 : 0);
   if (this.recent.length > 5) this.recent.shift();
   if (this.first < 0 && this.recent.reduce(function (a, b) { return a + b; }, 0) >= o.speechWindows) {
@@ -70,7 +118,7 @@ Detector.prototype.heardSpeech = function () { return this.first >= 0; };
 // the phrase when the speaker said when it ended, by letting go of the button: the soft start and
 // end of a quiet voice are lost otherwise.
 Detector.prototype.range = function (everything) {
-  if (this.first < 0) return null;
+  if (this.first < 0 && !(everything && this.shortSpeech)) return null;
   var o = this.options;
   if (everything) return [o.guard, this.count];
   return [Math.max(o.guard, this.first - o.leadIn), this.count - Math.max(0, this.quiet - o.tail)];

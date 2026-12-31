@@ -3,10 +3,22 @@
 <head>
   <meta charset="utf-8">
   <title>Local Voice card</title>
+  <link rel="preload" href="fonts/NotoSans-latin-wght.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="fonts/NotoSans-cyrillic-wght.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="stylesheet" href="card.css">
 </head>
 <body>
-  <div id="orb"></div>
+  <!-- Give webOS a transparent first paint. An entirely empty window can
+       otherwise be mapped eight seconds later, interrupting a new keyboard. -->
+  <span aria-hidden="true" style="position:fixed;color:transparent;font:1px/1px sans-serif">&nbsp;</span>
+  <div id="orb">
+    <div id="captions" aria-live="off">
+      <div id="caption">
+        <div id="captionSurface"></div>
+        <div id="phraseClip" dir="auto"><div id="phrase"><span id="settled"></span><span id="draft"></span><span id="tail"><span id="lastWord"></span><span id="continuing" aria-hidden="true"><i></i><i></i><i></i></span></span></div></div>
+      </div>
+    </div>
+  </div>
   <div id="shell">
     <div id="card" role="status">
       <span id="bars"><i></i><i></i><i></i><i></i><i></i><i></i><i></i></span>
@@ -15,6 +27,7 @@
   </div>
   <script src="orb/ai-orb.js"></script>
   <script src="level.js"></script>
+  <script src="captions.js"></script>
   <script src="card.js"></script>
 </body>
 </html>

@@ -7,8 +7,7 @@
   var METER = 'luna://com.webos.service.voiceconductor/getVoiceUiEvents';
   var button = document.getElementById('toggle');
   var status = document.getElementById('status');
-  // The box is only a display. A real text box would bring up the keyboard, and the card, like
-  // any new window, closes the keyboard and leaves the box unable to take text.
+  // The test box only displays the result, so it doesn't open the keyboard.
   var test = document.getElementById('test');
   var meter = document.getElementById('meter');
   var fill = document.getElementById('fill');
@@ -23,6 +22,7 @@
   var modelNote = document.getElementById('modelNote');
   var debugButton = document.getElementById('debug');
   var toastsButton = document.getElementById('toasts');
+  var captionsButton = document.getElementById('captions');
   var engineButton = document.getElementById('engine'), engineNote = document.getElementById('engineNote');
   var modeNote = document.getElementById('modeNote');
   var pill = document.getElementById('pill');
@@ -36,15 +36,23 @@
     none: 'The button does nothing here. Apps\' own microphone buttons still work.'
   };
   var TUNE_WAIT = 60000;   // as the service: an unused request to tune lapses
-  var state = null, busy = false, feed = null, speechLevel = 150, tuneEnds = 0, modeNow = 'hold';
+  var CTL_WAIT = 20000, FEED_IDLE = 20000;
+  var state = null, busy = false, feed = null, feedAt = 0, speechLevel = 150, tuneEnds = 0, modeNow = 'hold';
+  var readingTyped = false, readingTuned = false;
+  var directResults = false;
+  var changingCaptions = false;
   // Older engines can collect a bridge while its call is in flight, so hold each until it answers.
   var bridges = [];
 
   function ctl(command, done) {
     var bridge = new window.PalmServiceBridge();
     bridges.push(bridge);
-    bridge.onservicecallback = function (msg) {
-      bridges.splice(bridges.indexOf(bridge), 1);
+    function finish(msg) {
+      var index = bridges.indexOf(bridge);
+      if (index < 0) return;
+      bridges.splice(index, 1);
+      clearTimeout(timeout);
+      if (!msg) { try { bridge.cancel(); } catch (e) {} }
       var reply = {}, answer = null;
       try { reply = JSON.parse(msg); } catch (e) {}
       try {
@@ -52,8 +60,11 @@
         answer = JSON.parse(lines[lines.length - 1]);
       } catch (e) {}
       done(answer, reply);
-    };
-    bridge.call(EXEC, JSON.stringify({command: 'sh ' + CTL + ' ' + command}));
+    }
+    var timeout = setTimeout(finish, CTL_WAIT);
+    bridge.onservicecallback = finish;
+    try { bridge.call(EXEC, JSON.stringify({command: 'sh ' + CTL + ' ' + command})); }
+    catch (e) { finish(); }
   }
   function showMode(value) {
     modeNow = value;
@@ -66,16 +77,30 @@
     ctl('button ' + next, function () {});
   }
   function showModel(a) {
-    modelNote.textContent = a.model ? 'Using ' + a.model + '. Download, switch or delete models here.' : 'No speech model is loaded. Open Speech models to download one.';
+    modelNote.textContent = a.model ? 'Using ' + modelName(a.model) + '. Download, switch or delete models here.' : 'No speech model is loaded. Open Speech models to download one.';
     modelNote.className = a.model ? 'note' : 'note error';
+  }
+  function modelName(id) {
+    return id.indexOf('tinyasr-') === 0 ? 'TinyASR (' + id.slice(8).split('-').join(', ').toUpperCase() + ' pack)' : id;
   }
   function showSpeech(value) {
     speechLevel = value;
     speech.textContent = 'Speech level: ' + value;
     mark.style.left = (100 * window.VoiceLevel.height(value)).toFixed(1) + '%';
   }
+  function showResult(text) {
+    window.SettingPreview.close();
+    test.textContent = text;
+    test.className = 'result';
+  }
   // How loud the voice is, ten times a second, with a mark at the level that counts as speech.
   function level(o) {
+    // The remote's microphone can bypass page key events.
+    if (o.micReady || (!window.LV_DEMO && o.mean > 0)) window.SettingPreview.close();
+    if (o.micReady && state && state.captions) {
+      test.textContent = '';
+      test.className = '';
+    }
     if (typeof o.mean !== 'number') return;
     var scale = 'scaleX(' + window.VoiceLevel.height(o.mean).toFixed(3) + ')';
     fill.style.webkitTransform = scale;
@@ -83,18 +108,34 @@
     meter.className = window.VoiceLevel.colour(o.mean, speechLevel);
     if (o.speechLevel && o.speechLevel !== speechLevel) showSpeech(o.speechLevel);
   }
+  function stopLevel() {
+    directResults = false;
+    var previous = feed;
+    feed = null;
+    if (previous) { try { previous.cancel(); } catch (e) {} }
+  }
   function watchLevel(running) {
-    if (!running) {
-      if (feed) feed.cancel();
-      feed = null;
+    if (!running || document.hidden || window.ModelView.isOpen()) {
+      stopLevel();
       return level({mean: 0});
     }
-    if (feed) return;
-    feed = new window.PalmServiceBridge();
-    feed.onservicecallback = function (msg) {
-      try { level(JSON.parse(msg)); } catch (e) {}
+    // On idle we get no meter events. Renew an idle subscription periodically to recover even
+    // if webOS dropped it silently when the microphone service restarted.
+    if (feed && Date.now() - feedAt < FEED_IDLE) return;
+    stopLevel();
+    var b = feed = new window.PalmServiceBridge();
+    feedAt = Date.now();
+    b.onservicecallback = function (msg) {
+      if (b !== feed) return;
+      var o;
+      try { o = JSON.parse(msg); } catch (e) { return; }
+      if (o.returnValue === false) return stopLevel();
+      feedAt = Date.now();
+      if (o.results) directResults = true;
+      if (o.result) showResult(o.result);
+      level(o);
     };
-    feed.call(METER, '{"subscribe":true}');
+    try { b.call(METER, '{"subscribe":true,"results":true}'); } catch (e) { stopLevel(); }
   }
   // The pill and the line under the name say how things are; a problem gets a banner.
   function state3(text, pillClass, line, problem) {
@@ -106,22 +147,34 @@
     banner.className = 'banner bad';
     banner.textContent = problem || '';
   }
-  // Toasts: for a phrase typed into a text box, where a card would close the keyboard, and for a
-  // message whose card failed to open. Off by default.
+  // Toasts include a listening cue if the floating card is unavailable while typing.
   // Performance: whether the speech model stays loaded or loads when the button is pressed.
   function showEngine(a) {
     var demand = a.engine === 'demand', low = !a.loaded && a.need_mb > 0;
+    var memory = a.engine_mb ? a.engine_mb + ' MiB in RAM' : '';
+    if (a.engine_swap_mb) memory += (memory ? ', ' : '') + a.engine_swap_mb + ' MiB swapped';
+    var detail = '';
+    if (a.loaded && memory) detail = ' Voice engine uses ' + memory + '.';
+    else if (a.loading || a.loading_mb) detail = ' Loading model' + (a.loading_mb ? ' (' + a.loading_mb + ' MiB in RAM)' : '') + '.';
+    else if (!demand && a.enabled && a.model && a.loaded === false && !low) detail = ' Waiting for the model to load.';
     engineButton.textContent = demand ? 'On demand' : 'Always loaded';
     engineNote.textContent = (demand ?
-      'Slower start, less idle memory. The model loads when you press the button, which takes a few seconds, and unloads after 5 minutes unused. A toast says when it is waking up.' :
-      'Faster start, more idle memory. The model stays loaded' + (a.engine_mb ? ', using about ' + a.engine_mb + ' MB,' : '') + ' so voice answers the button at once.') +
-      (low ? ' It could not load: it needs ' + a.need_mb + ' MB and ' + a.free_mb + ' MB is free. Close an app to make room.' : '') +
+      'Slower start, less idle memory. Loads on the first press and unloads after 5 minutes unused.' :
+      'Faster start, more idle memory. Keeps the model loaded for a quicker response.') +
+      detail + (low ? ' It needs ' + a.need_mb + ' MiB to load, with ' + a.free_mb + ' MiB free. Close an app to make room.' : '') +
       ' Press to change.';
     engineNote.className = low ? 'note error' : 'note';
   }
   function showToasts(on) {
     toastsButton.textContent = 'Toasts: ' + (on ? 'on' : 'off');
     toastsButton.className = 'ctl' + (on ? ' on' : '');
+    toastsButton.setAttribute('aria-pressed', String(on));
+  }
+  function showCaptions(on) {
+    captionsButton.textContent = 'Live captions: ' + (on ? 'on' : 'off');
+    captionsButton.className = 'ctl' + (on ? ' on' : '');
+    captionsButton.setAttribute('aria-pressed', String(on));
+    captionsButton.setAttribute('aria-busy', String(changingCaptions));
   }
   function show(a) {
     state = a;
@@ -133,6 +186,7 @@
       debugButton.textContent = 'Debug log: ' + (a.debug ? 'on' : 'off');
       debugButton.className = 'ctl wide' + (a.debug ? ' on' : '');
       showToasts(!!a.toasts);
+      showCaptions(!!a.captions);
       showEngine(a);
     }
     busy = false;
@@ -144,12 +198,12 @@
     } else if (a.blocked) {
       state3('blocked', 'bad', a.enabled ? 'On, waiting for the microphone service' : 'Off, and the microphone service is off',
         a.enabled ?
-        'Blocked: this TV\'s microphone service is turned off, so apps get no microphone. A privacy tool may have done this. In Life\'s Good Without Spying 0.12 or later, turn on both Local Voice exceptions in its Exceptions tab and choose Apply changes. This resumes by itself once the service is back.' :
-        'This TV\'s microphone service is also turned off, and it has to be back before this can work. A privacy tool may have done this. In Life\'s Good Without Spying 0.12 or later, turn on both Local Voice exceptions in its Exceptions tab and choose Apply changes.');
+        'Blocked: this TV\'s microphone service is turned off, so apps get no microphone. A privacy tool may have done this. In Life\'s Good Without Spying 0.12 or later, turn on all Local Voice exceptions in its Exceptions tab and choose Apply changes. This resumes by itself once the service is back.' :
+        'This TV\'s microphone service is also turned off, and it has to be back before this can work. A privacy tool may have done this. In Life\'s Good Without Spying 0.12 or later, turn on all Local Voice exceptions in its Exceptions tab and choose Apply changes.');
     } else if (a.error) {
       state3('problem', 'bad', a.enabled ? 'On, with a problem' : 'Off', a.error);
     } else if (a.running) {
-      state3('on', '', 'LG\'s voice service is replaced until you turn this off.' + (a.model ? ' Model: ' + a.model + '.' : ''), '');
+      state3('on', '', 'LG\'s voice service is replaced until you turn this off.' + (a.model ? ' Model: ' + modelName(a.model) + '.' : ''), '');
     } else if (a.enabled) {
       state3('starting', 'unknown', 'Starting…', '');
     } else {
@@ -168,18 +222,22 @@
   // Another app can change things while this one is away, so look again whenever it comes back,
   // and every few seconds while it shows. Starts what a cleared block or a late boot left stopped.
   function refresh() {
-    if (busy || document.hidden) return;
+    if (document.hidden) return stopLevel();
+    if (busy || window.ModelView.isOpen()) return;
     busy = true;
     ctl('status', function (a) {
       if (a && a.enabled && !a.running && !a.blocked) return run('start');
+      // Free memory fluctuates on every poll. It only appears in a low-memory warning.
+      if (a && state && !a.need_mb) state.free_mb = a.free_mb;
       var same = JSON.stringify(a) === JSON.stringify(state);
       busy = false;
       if (!same) show(a);
+      else watchLevel(a && a.running);
     });
   }
   // The arrow keys move to the nearest button that way, on the main page or the models panel.
   function buttons() {
-    var root = document.getElementById(window.Compat.isOpen() ? 'compat' : window.ModelView.isOpen() ? 'panel' : 'main');
+    var root = document.getElementById(window.ModelView.isOpen() ? 'panel' : 'main');
     return Array.prototype.filter.call(root.getElementsByTagName('button'), function (b) {
       return !b.disabled && b.getClientRects().length > 0;
     });
@@ -237,7 +295,7 @@
     if (a && (a.level || a.error)) {
       tuneEnds = 0;
       if (a.level) showSpeech(a.level);
-      listener = null;
+      stopListening();
       tuning(false, a.level ? 'Done. Room ' + a.quiet + ', voice ' + a.voice + ', so the speech level is ' + a.level + '.' : a.error + '. Try again.');
     } else if (Date.now() > tuneEnds) {
       tuneEnds = 0;
@@ -259,10 +317,12 @@
     stopListening();
     var b = listener = new window.PalmServiceBridge();
     b.onservicecallback = function (msg) {
+      if (listener !== b) return;
       var o = {};
       try { o = JSON.parse(msg); } catch (e) {}
-      if (o.returnValue === false && listener === b && tuneEnds) {
-        listener = null;
+      if (o.event === 'sessionEnd') stopListening();
+      else if (o.returnValue === false && tuneEnds) {
+        stopListening();
         note.textContent = 'Hold the microphone button, wait two seconds, say a sentence in your normal voice, then let go.';
       }
     };
@@ -270,11 +330,9 @@
   }
   function stopListening() {
     if (!listener) return;
-    try { listener.cancel(); } catch (e) {}
+    var previous = listener;
     listener = null;
-    var b = new window.PalmServiceBridge();
-    b.onservicecallback = function () {};
-    b.call(VOICE + 'cancelRecognition', '{}');
+    try { previous.cancel(); } catch (e) {}
   }
   button.addEventListener('click', function () {
     run(state && state.enabled ? 'disable' : state ? 'enable' : 'status');
@@ -288,7 +346,7 @@
   engineButton.addEventListener('click', function () {
     if (!state) return;
     var next = state.engine === 'demand' ? 'always' : 'demand';
-    showEngine({engine: next, loaded: true});
+    showEngine({engine: next});
     ctl('engine ' + next, function (a) { if (a) show(a); });
   });
   toastsButton.addEventListener('click', function () {
@@ -296,17 +354,24 @@
     showToasts(!state.toasts);
     ctl('toasts ' + (state.toasts ? 'off' : 'on'), function (a) { if (a) show(a); });
   });
+  captionsButton.addEventListener('click', function () {
+    if (!state || changingCaptions) return;
+    changingCaptions = true;
+    var on = !state.captions;
+    showCaptions(on);
+    ctl('captions ' + (on ? 'on' : 'off'), function (a) {
+      changingCaptions = false;
+      if (a) show(a);
+      else { showCaptions(!!(state && state.captions)); refresh(); }
+    });
+  });
   model.addEventListener('click', function () {
+    stopLevel();
     window.ModelView.open(ctl, function () {
       model.focus();
       refresh();
     });
   });
-  var reportButton = document.getElementById('report');
-  reportButton.addEventListener('click', function () {
-    window.Compat.open(ctl, function () { (reportButton.disabled ? debugButton : reportButton).focus(); });
-  });
-  window.Compat.init(ctl);
   less.addEventListener('click', function () { nudge(-1); });
   more.addEventListener('click', function () { nudge(1); });
   tune.addEventListener('click', function () {
@@ -323,8 +388,7 @@
       return;
     }
     if (e.keyCode === 461 || e.keyCode === 27) {
-      if (window.Compat.isOpen()) window.Compat.close();
-      else if (window.ModelView.isOpen()) window.ModelView.close();
+      if (window.ModelView.isOpen()) window.ModelView.close();
       else window.close();
     }
     else if (e.keyCode === 37) move(-1, 0);
@@ -345,13 +409,22 @@
   window.addEventListener('focus', refresh);
   setInterval(refresh, 5000);
   setInterval(function () {
-    if (document.hidden) return;
-    ctl('typed', function (a) {
-      if (!a || !a.text) return;
-      test.textContent = a.text;
-      test.className = '';
-    });
-    if (tuneEnds) ctl('tuned', tuned);
+    if (document.hidden || window.ModelView.isOpen()) return;
+    if (!directResults && !readingTyped) {
+      readingTyped = true;
+      ctl('typed', function (a) {
+        readingTyped = false;
+        if (a && a.text && !directResults) showResult(a.text);
+      });
+    }
+    if (tuneEnds && !readingTuned) {
+      readingTuned = true;
+      var expected = tuneEnds;
+      ctl('tuned', function (a) {
+        readingTuned = false;
+        if (tuneEnds === expected) tuned(a);
+      });
+    }
   }, 1000);
   run('status');
 })();
