@@ -39,13 +39,12 @@ window.LiveCaptions = (function () {
   function stopMotion() {
     while (motion.length) motion.pop().cancel();
   }
-  function grow(before) {
-    var after = parseFloat(getComputedStyle(surface).width);
+  function grow(before, after, direction) {
     if (!(after > before + 6)) return;
     // Scale only the background. Move the faded edge with it while the
     // text stays at its final line width and follows the opposite edge.
     // No layout or gradient repaint is needed on animation frames.
-    var delta = (after - before) * (getComputedStyle(clip).direction === 'rtl' ? -1 : 1);
+    var delta = (after - before) * (direction === 'rtl' ? -1 : 1);
     var timing = {duration: 125, easing: 'cubic-bezier(.2,.7,.25,1)'};
     function move(node, from) {
       motion.push(node.animate([{transform: from}, {transform: 'none'}], timing));
@@ -58,7 +57,8 @@ window.LiveCaptions = (function () {
     if (!complete) text = text.replace(/[.,!?…]+$/, '');
     if (final || !text || (last === text && !complete)) return;
     var split = complete ? text.length : sharedWords(last, text);
-    var before = last && parseFloat(getComputedStyle(surface).width);
+    var animate = surface.animate && !(reduce && reduce.matches);
+    var before = last && animate && parseFloat(getComputedStyle(surface).width);
     stopMotion();
     final = complete;
     last = text;
@@ -72,9 +72,14 @@ window.LiveCaptions = (function () {
     draft.className = lastWord.className = '';
     layer.className = complete ? 'visible final' : 'visible';
     // Keep the most recent two lines visible even for scripts without spaces.
-    phrase.scrollTop = phrase.scrollHeight;
+    var scrollHeight = phrase.scrollHeight;
+    // Read geometry together, while layout is up to date. The animation
+    // class and scroll position do not affect the measured logical width.
+    var after = before && parseFloat(getComputedStyle(surface).width);
+    var direction = after > before + 6 && getComputedStyle(clip).direction;
+    phrase.scrollTop = scrollHeight;
     draft.className = lastWord.className = complete ? '' : 'new-words';
-    if (before && surface.animate && !(reduce && reduce.matches)) grow(before);
+    if (before) grow(before, after, direction);
   }
   function show(id, Bridge, uri) {
     if (id && id === session && feed) return;

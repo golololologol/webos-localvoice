@@ -141,3 +141,34 @@ for (i = 0; i < 5; i++) {
 }
 assert.strictEqual(filteredDetector.heardSpeech(), true);
 console.log('ok   calibrated speech detector ignores hum but hears speech');
+
+// The PCM may be a slice of a shared allocation and need not be aligned.
+function unaligned(data, extra) {
+  var outer = Buffer.alloc(data.length + extra + 2, 0x7f);
+  data.copy(outer, 1);
+  return {outer: outer, slice: outer.slice(1, data.length + 1 + extra)};
+}
+var shifted = unaligned(pcm([1000, -4000, 10000, 0, -7000]), 0);
+assert.strictEqual(Audio.prepare(shifted.slice), shifted.slice);
+assert.deepStrictEqual(shifted.slice, pcm([2000, -8000, 20000, 0, -14000]));
+assert.strictEqual(shifted.outer[0], 0x7f);
+assert.strictEqual(shifted.outer[shifted.outer.length - 1], 0x7f);
+
+var reference = varying(800, 40);
+var moved = unaligned(reference.data, 0);
+Audio.prepare(moved.slice, reference.levels.slice());
+assert.deepStrictEqual(moved.slice, Audio.prepare(reference.data, reference.levels));
+assert.throws(function () { Audio.prepare(Buffer.alloc(3)); }, RangeError);
+
+// Compare the full-window and short-tail paths with independent filter state.
+var alignedFilter = new Audio.Filter(), sliceFilter = new Audio.Filter();
+[speech, onset, tone([25], [900], 1600, 1600), fullTail.slice(0, 248)].forEach(function (window) {
+  var aligned = Buffer.from(window);
+  var shifted = unaligned(window, 1);
+  assert.strictEqual(sliceFilter.process(shifted.slice), alignedFilter.process(aligned));
+  assert.deepStrictEqual(shifted.slice.slice(0, window.length), aligned);
+  assert.strictEqual(shifted.slice[window.length], 0x7f, 'ignore incomplete final sample');
+  assert.strictEqual(shifted.outer[0], 0x7f);
+  assert.strictEqual(shifted.outer[shifted.outer.length - 1], 0x7f);
+});
+console.log('ok   PCM slices preserve neighbours, partial samples and filter state');

@@ -257,7 +257,23 @@
 +            #[cfg(feature = "std")]
 +            live: None,
              lang,
-@@ -172,3 +176,14 @@
+@@ -170,1 +174,15 @@
++    /// Advance only the streaming pass while the language is tentative.
++    /// Keep its events private until the normal language decision confirms it.
++    pub fn prime(&mut self, x: &[f32]) {
++        self.gap = f64::INFINITY;
++        self.ev = self.push(x);
++    }
++
++    /// On a language match, reproduce the first full refresh at the same
++    /// frame as if all the language-detection audio arrived in one push.
++    pub fn resume(&mut self, x: &[f32], total: usize) -> Vec<Event> {
++        self.gap = (total / FR as usize * FR as usize).min(3 * REFRESH as usize) as f64;
++        self.push(x)
++    }
++
+     /// Feed 16 kHz audio (any length); returns what changed.
+@@ -172,3 +190,14 @@
          let m = self.m;
 -        m.with_threads(|| self.push_here(x))
 +        // Leave CPU time for the floating card while listening. The final
@@ -273,7 +289,7 @@
 +            self.push_here(x)
 +        })
      }
-@@ -182,3 +197,9 @@
+@@ -182,3 +211,9 @@
          let frames: Vec<f32> = self.pending.drain(..n).collect();
 +        // A multilingual session starts with the audio already used for
 +        // language detection. Skip stale intermediate refreshes during replay.
@@ -283,12 +299,12 @@
          for f in frames.chunks_exact(FR as usize) {
 +            if crate::model::cancelled() {break;}
              self.frame(f);
-@@ -353,3 +374,3 @@
+@@ -353,3 +388,3 @@
          }
 -        let (x, map) = {
 +        let (mut x, map) = {
              let (fr, v) = self.frames(a, b);
-@@ -357,2 +378,7 @@
+@@ -357,2 +392,7 @@
          };
 +        // For this pack's Russian previews, 480 ms of the synthetic
 +        // silence from compress() is enough. Never shorten captured speech.

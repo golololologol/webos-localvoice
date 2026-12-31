@@ -17,11 +17,22 @@ function writable(engine) {
   return engine.tinyasr && engine.ready && engine.child && !engine.stopping;
 }
 
-function frame(id, pcm) {
-  var header = Buffer.alloc(8);
-  header.writeInt32LE(pcm ? -(pcm.length / 2) : RESET, 0);
+// Copy the new PCM directly behind its header, including any windows
+// accumulated while the previous preview was running.
+function frame(id, windows, from) {
+  var header = Buffer.allocUnsafe(8);
   header.writeUInt32LE(id, 4);
-  return pcm ? Buffer.concat([header, pcm]) : header;
+  if (!windows) {
+    header.writeInt32LE(RESET, 0);
+    return header;
+  }
+  var parts = [header], bytes = 0;
+  for (var i = from; i < windows.length; i++) {
+    parts.push(windows[i]);
+    bytes += windows[i].length;
+  }
+  header.writeInt32LE(-(bytes / 2), 0);
+  return Buffer.concat(parts, bytes + 8);
 }
 
 function write(engine, data) {
@@ -70,8 +81,7 @@ Preview.prototype.feed = function (s, engine) {
   var minimum = active.next - active.start < EARLY_WINDOWS ? 1 : DELTA_WINDOWS;
   if (this.pending !== null || count < minimum) return false;
 
-  var pcm = Buffer.concat(s.windows.slice(active.next));
-  if (!write(engine, frame(s.id, pcm))) {
+  if (!write(engine, frame(s.id, s.windows, active.next))) {
     this.disabled = s.id;
     return false;
   }

@@ -23,9 +23,10 @@ function append(s, count) {
 }
 
 function pcm(frame, s, from, to) {
-  assert.strictEqual(frame.readInt32LE(0), -(to - from) * WINDOW / 2);
+  var expected = Buffer.concat(s.windows.slice(from, to));
+  assert.strictEqual(frame.readInt32LE(0), -expected.length / 2);
   assert.strictEqual(frame.readUInt32LE(4), s.id);
-  assert.deepStrictEqual(frame.slice(8), Buffer.concat(s.windows.slice(from, to)));
+  assert.deepStrictEqual(frame.slice(8), expected);
 }
 
 var f = fixture(), p = f.previews, engine = f.engine, s = session(1, 4);
@@ -77,6 +78,23 @@ append(s, 2);
 assert.strictEqual(p.feed(s, engine), true);
 assert.strictEqual(p.reply('PARTIAL 2 one two', s), 'one two');
 console.log('ok   one preview at a time, retaining every PCM delta without repeating captions');
+
+// The engine can acknowledge a packet without repeating its cached text.
+// A short final buffer must not include bytes outside the supplied slice.
+f = fixture(); p = f.previews; engine = f.engine; s = session(9, 3);
+assert.ok(p.feed(s, engine));
+assert.strictEqual(p.reply('PARTIAL 9 one', s), 'one');
+var tail = Buffer.alloc(507, 123);
+s.windows.push(tail.slice(3, 505));
+assert.ok(p.feed(s, engine));
+pcm(f.frames[1], s, 3, 4);
+tail.fill(0);
+assert.strictEqual(f.frames[1][8], 123);
+append(s, 1);
+assert.strictEqual(p.reply('PARTIAL 9 ', s), '');
+pcm(f.frames[2], s, 4, 5);
+assert.strictEqual(p.reply('PARTIAL 9 one', s), '');
+console.log('ok   empty acknowledgements drain pending audio without repeating a draft');
 
 f = fixture(); p = f.previews; engine = f.engine; s = session(8, 10);
 assert.ok(p.feed(s, engine));

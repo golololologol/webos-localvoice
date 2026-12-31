@@ -22,6 +22,13 @@ The source is the `local-voice` branch of
 back here. Tune the look with `npm run dev` (the playground) and its Export
 panel, which produces `orb.config.json`.
 
+For the TV build, start with AI-Orb commit `c6a338c9eb0c665924f9b82a92fcf792cf169e5d`
+and apply [webos-rendering.patch](webos-rendering.patch) to the TypeScript sources
+before running `npm ci` and `npm run build:lib`. The patch keeps the shader’s
+smooth edge, skips work outside the orb and stops drawing even when a quick
+button release cancels the transition. Older browsers without ResizeObserver
+keep the per-frame size check.
+
 The bundle targets ES2015 so it runs on older TV Chromium builds. Load it with a
 plain `<script src>` tag, not `type="module"`.
 

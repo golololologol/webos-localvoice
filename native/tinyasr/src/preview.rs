@@ -4,6 +4,7 @@ use tinyasr::{Event, Options, Session};
 
 const RATE: usize = tinyasr::SAMPLE_RATE as usize;
 const FIRST_LID: usize = RATE * 16 / 25; // 640 ms
+const PRIME_AT: usize = RATE / 2; // The first streaming chunk is available by 500 ms.
 const RETRY_LID: usize = RATE * 8 / 25; // 320 ms
 const RECHECK_LID: usize = RATE * 4 / 5; // 800 ms
 const RECHECK_LIMIT: usize = RATE * 3;
@@ -14,6 +15,9 @@ pub struct Preview<'a> {
     pub id: u32,
     recognizer: &'a Recognizer,
     session: Option<Session<'a>>,
+    // Nothing from this tentative stream may be displayed until the normal
+    // language check confirms it. It never feeds the final recognizer.
+    primed: Option<(Session<'a>, usize)>,
     // Keep an early replay window while language identification is undecided.
     history: Vec<f32>,
     samples: usize,
@@ -36,6 +40,7 @@ impl<'a> Preview<'a> {
             id,
             recognizer,
             session,
+            primed: None,
             history: Vec::new(),
             samples: 0,
             next_lid,
@@ -56,24 +61,68 @@ impl<'a> Preview<'a> {
                 self.history.drain(..self.history.len() - RECHECK_LIMIT);
             }
         }
+        if self.next_lid == Some(FIRST_LID)
+            && (PRIME_AT..FIRST_LID).contains(&self.samples)
+            && self.primed.is_none()
+        {
+            self.primed = self.prime();
+        }
         if self.next_lid.is_some_and(|next| self.samples >= next) && self.identify()? {
             return Ok(&self.text);
         }
         if let Some(session) = self.session.as_mut() {
             let events = session.push(audio);
+            // Still acknowledge every input, but don't resend cached text
+            // over the pipe when the decoder produced no new evidence.
+            if events.is_empty() {
+                return Ok("");
+            }
             self.update(events);
         }
         Ok(&self.text)
     }
 
+    fn language(&self) -> Option<(String, f32)> {
+        self.recognizer
+            .lid
+            .as_ref()?
+            .detect(&self.history, &self.recognizer.languages())
+    }
+
+    fn prime(&self) -> Option<(Session<'a>, usize)> {
+        let options = preview_options();
+        if options.low_cpu {
+            return None;
+        }
+        let (lang, _) = self.language()?;
+        let mut session = Session::new(&self.recognizer.model, &lang, options).ok()?;
+        session.prime(&self.history);
+        Some((session, self.samples))
+    }
+
+    fn replay(&mut self, lang: &str) -> Result<(), String> {
+        self.session = None;
+        let (session, events) = match self.primed.take().filter(|(s, _)| s.lang() == lang) {
+            Some((mut session, offset)) => {
+                let events = session.resume(&self.history[offset..], self.history.len());
+                (session, events)
+            }
+            None => {
+                let mut session = Session::new(&self.recognizer.model, lang, preview_options())?;
+                let events = session.push(&self.history);
+                (session, events)
+            }
+        };
+        self.session = Some(session);
+        self.committed.clear();
+        self.text.clear();
+        self.update(events);
+        Ok(())
+    }
+
     /// Returns true if this call already fed the new samples, as part of replay.
     fn identify(&mut self) -> Result<bool, String> {
-        let model = &self.recognizer.model;
-        let candidate = self
-            .recognizer
-            .lid
-            .as_ref()
-            .and_then(|lid| lid.detect(&self.history, &self.recognizer.languages()));
+        let candidate = self.language();
         let mut replayed = false;
         if let Some((lang, confidence)) = candidate {
             let switch = self.session.as_ref().is_none_or(|session| {
@@ -81,14 +130,8 @@ impl<'a> Preview<'a> {
                     && confidence > self.confidence + SWITCH_MARGIN
             });
             if switch {
-                self.session = None;
-                let mut session = Session::new(model, &lang, preview_options())?;
-                let events = session.push(&self.history);
-                self.session = Some(session);
+                self.replay(&lang)?;
                 self.confidence = confidence;
-                self.committed.clear();
-                self.text.clear();
-                self.update(events);
                 replayed = true;
             } else if self
                 .session
@@ -106,6 +149,7 @@ impl<'a> Preview<'a> {
                 self.next_lid = Some((self.samples + RECHECK_LID).min(RECHECK_LIMIT));
             }
         } else {
+            self.primed = None;
             self.next_lid = Some(self.samples + RETRY_LID);
         }
         Ok(replayed)

@@ -13,6 +13,18 @@ var HIGH_PASS_A2 = 0.9512461366983469;
 var WINDOW_BYTES = 3200;
 var FADE_BYTES = 320;
 
+// Use direct byte access for complete little-endian samples. This avoids
+// per-sample Buffer method overhead on old and new Node runtimes, including
+// slices that start on an odd byte offset.
+function readSample(pcm, i) {
+  var sample = pcm[i] | (pcm[i + 1] << 8);
+  return (sample << 16) >> 16;
+}
+function writeSample(pcm, i, sample) {
+  pcm[i] = sample & 255;
+  pcm[i + 1] = (sample >> 8) & 255;
+}
+
 function Filter() {
   this.input1 = null;
   this.input2 = 0;
@@ -28,17 +40,17 @@ Filter.prototype.process = function (pcm) {
   var length = pcm.length & ~1;
   if (!length) return 0;
   var started = this.input1 !== null;
-  var x1 = started ? this.input1 : pcm.readInt16LE(0);
+  var x1 = started ? this.input1 : readSample(pcm, 0);
   var x2 = started ? this.input2 : x1;
   var y1 = this.output1, y2 = this.output2;
   if (!this.enabled && length > this.filtered.length) this.filtered = Buffer.alloc(length);
   var out = this.enabled ? pcm : this.filtered;
   var rawSum = 0, filteredSum = 0, i;
   for (i = 0; i < length; i += 2) {
-    var x = pcm.readInt16LE(i);
+    var x = readSample(pcm, i);
     var y = HIGH_PASS_GAIN * (x - 2 * x1 + x2) + HIGH_PASS_A1 * y1 - HIGH_PASS_A2 * y2;
     var sample = Math.max(-32768, Math.min(32767, Math.round(y)));
-    out.writeInt16LE(sample, i);
+    writeSample(out, i, sample);
     rawSum += Math.abs(x);
     filteredSum += Math.abs(sample);
     x2 = x1; x1 = x;
@@ -55,9 +67,9 @@ Filter.prototype.process = function (pcm) {
   // Fade a late transition over 10 ms to avoid creating a click in speech.
   if (started) {
     for (i = 0; i < FADE_BYTES; i += 2) {
-      var filtered = out.readInt16LE(i);
-      var blended = Math.round(pcm.readInt16LE(i) * (1 - i / FADE_BYTES) + filtered * i / FADE_BYTES);
-      out.writeInt16LE(blended, i);
+      var filtered = readSample(out, i);
+      var blended = Math.round(readSample(pcm, i) * (1 - i / FADE_BYTES) + filtered * i / FADE_BYTES);
+      writeSample(out, i, blended);
       filteredSum += Math.abs(blended) - Math.abs(filtered);
     }
   }
@@ -92,11 +104,13 @@ function balance(pcm, levels) {
     var start = Math.max(0, i * WINDOW_BYTES - WINDOW_BYTES / 2);
     var end = i === levels.length ? pcm.length : Math.min(pcm.length, i * WINDOW_BYTES + WINDOW_BYTES / 2);
     var step = 2 * (target - gain) / (end - start);
-    for (var j = start; j < end; j += 2) {
-      var sample = Math.round(pcm.readInt16LE(j) * gain);
-      pcm.writeInt16LE(Math.max(-32768, Math.min(32767, sample)), j);
+    for (var j = start; j < (end & ~1); j += 2) {
+      var sample = Math.round(readSample(pcm, j) * gain);
+      writeSample(pcm, j, Math.max(-32768, Math.min(32767, sample)));
       gain += step;
     }
+    // Preserve the checked read if a caller supplies half a sample.
+    if (j < end) pcm.readInt16LE(j);
   }
   return pcm;
 }
@@ -106,10 +120,11 @@ function balance(pcm, levels) {
 // gain estimation. The scaled output still fits signed 16-bit PCM.
 function prepare(pcm, levels) {
   if (changingLevel(levels)) return balance(pcm, levels);
+  if (pcm.length & 1) pcm.readInt16LE(pcm.length - 1);
   var peak = 1, i;
   var histogram = new Uint32Array(257);
   for (i = 0; i < pcm.length; i += 2) {
-    var magnitude = Math.abs(pcm.readInt16LE(i));
+    var magnitude = Math.abs(readSample(pcm, i));
     peak = Math.max(peak, magnitude);
     histogram[magnitude >> 7]++;
   }
@@ -123,8 +138,8 @@ function prepare(pcm, levels) {
   var gain = Math.min(MAX_GAIN, TARGET_PEAK / (robustPeak * 2 < peak ? robustPeak : peak));
   if (gain <= 1) return pcm;
   for (i = 0; i < pcm.length; i += 2) {
-    var sample = Math.round(pcm.readInt16LE(i) * gain);
-    pcm.writeInt16LE(Math.max(-32768, Math.min(32767, sample)), i);
+    var sample = Math.round(readSample(pcm, i) * gain);
+    writeSample(pcm, i, Math.max(-32768, Math.min(32767, sample)));
   }
   return pcm;
 }

@@ -14,19 +14,19 @@
       "shortDescription": "Speech recognition that runs on the TV, for the remote's microphone button and apps with their own",
       "pool": "main",
       "fullDescriptionUrl": "https://raw.githubusercontent.com/golololologol/webos-localvoice/main/docs/full_description.html",
-      "manifestUrl": "https://github.com/golololologol/webos-localvoice/releases/download/v0.7.0/com.haywire.localvoice.manifest.json",
+      "manifestUrl": "https://github.com/golololologol/webos-localvoice/releases/download/v0.7.1/com.haywire.localvoice.manifest.json",
       "manifest": {
         "id": "com.haywire.localvoice",
-        "version": "0.7.0",
+        "version": "0.7.1",
         "type": "web",
         "title": "Local Voice",
         "appDescription": "Speech recognition that runs on the TV, for the remote's microphone button and apps with their own",
         "iconUri": "https://raw.githubusercontent.com/golololologol/webos-localvoice/main/app/largeIcon.png",
         "sourceUrl": "https://github.com/golololologol/webos-localvoice",
         "rootRequired": true,
-        "ipkUrl": "https://github.com/golololologol/webos-localvoice/releases/download/v0.7.0/com.haywire.localvoice_0.7.0_all.ipk",
+        "ipkUrl": "https://github.com/golololologol/webos-localvoice/releases/download/v0.7.1/com.haywire.localvoice_0.7.1_all.ipk",
         "ipkHash": {
-          "sha256": "b973452bccea847c1ce42b2026b724312470838aaf3cd4246e61e076d25409ec"
+          "sha256": "0aad707b5704e2bf479f79e83ec33e69ca361bc1d2a59e0ffa84342e88af8235"
         }
       }
     }

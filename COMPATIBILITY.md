@@ -1,10 +1,16 @@
 # Compatibility
 
-Local Voice v0.7.0 targets rooted LG webOS TVs with the Homebrew Channel. The app chooses an audio service, a window type and a recognition engine separately. A TV can run Local Voice even when a particular model is unavailable.
+Local Voice targets rooted LG webOS TVs with the Homebrew Channel. The app chooses an audio service, a window type and a recognition engine separately. A TV can run Local Voice even when a particular model is unavailable.
 
-## Device and browser checks
+## Checks for 0.7.1
 
-| Platform | Checks for this version | Scope |
+- **LG C3, webOS 24.** The app and its floating window updated in place. TinyASR loaded with the same model, enabled languages and microphone settings. This was an installation check.
+- **LG C4, webOS 25.** We compared 20 recordings using the English, Russian and Ukrainian pack with English and Russian enabled. The first word shown and the final text matched 0.7.0 on every recording. Seven had a correct first word in under a second on both builds. A long first word or a pause before speaking can still take longer.
+- **Older hardware.** Both TinyASR binaries passed a live caption, reset, speech and silence check on the five emulated CPU profiles below. The service tests passed on Node 8.12 and 12.0. Older physical TVs still need testing.
+
+## Device and browser checks from 0.7.0
+
+| Platform | Checks | Scope |
 | --- | --- | --- |
 | LG C4, webOS 25 | Installed the IPK, opened the settings and speech models, exercised a cold and a repeat search with the keyboard open, and checked that the overlay process exited after use. | Physical TV. Recorded speech replayed at the microphone socket boundary. |
 | webOS 5.x and 6.x | Chromium 68 and 79 exercised settings, pack selection, delayed hints, captions, keyboard changes and cleanup. | Desktop browser engines with simulated TV APIs. |
