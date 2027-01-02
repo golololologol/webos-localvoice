@@ -234,6 +234,28 @@ var tests = {
     ].join('\n'), []).out.split('\n');
     assert.deepStrictEqual(lines, ['false', 'true', 'voiceinput']);
   },
+  'a jailed service override blocks the matching microphone': function () {
+    var lines = run([
+      'touch "$HIDRAW_SERVICE"',
+      'echo "9 1 0:1 /lifesgoodwithoutspying.services/com.webos.service.voiceinput.sound.service /foo rw - tmpfs tmpfs rw" >> "$MOUNTS"',
+      'blocked_json',
+      'echo "10 1 0:1 /lifesgoodwithoutspying.services/com.webos.service.voiceinput.hidraw.service /foo rw - tmpfs tmpfs rw" >> "$MOUNTS"',
+      'blocked_process',
+      'echo "11 1 0:1 /lifesgoodwithoutspying.services/com.webos.service.voiceinput.service /foo rw - tmpfs tmpfs rw" >> "$MOUNTS"',
+      'blocked_process'
+    ].join('\n'), []).out.split('\n');
+    assert.deepStrictEqual(lines, ['false', 'voiceinput_hidraw', 'voiceinput']);
+  },
+  'only the current service can report a registration failure': function () {
+    var result = run([
+      'echo 42 > "$RUN/registration-failed"',
+      'node_pid() { echo 43; }; registration_error',
+      'node_pid() { echo 42; }; registration_error',
+      'node_pid() { return 1; }; registration_error',
+      'rm "$RUN/registration-failed"; node_pid() { echo 42; }; registration_error'
+    ].join('\n'), []);
+    assert.strictEqual(result.out, 'Waiting for the webOS voice service. Check whether another voice app is using it.');
+  },
   'a delayed start checks the enabled setting': function () {
     var r = run('json() { echo "$*"; }; start', []);
     assert.strictEqual(r.out, 'false not enabled');

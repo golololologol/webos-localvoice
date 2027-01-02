@@ -178,7 +178,7 @@
   }
   function show(a) {
     state = a;
-    watchLevel(a && a.running);
+    watchLevel(a && a.running && !a.error);
     if (a && a.speech) showSpeech(a.speech);
     if (a && MODES.indexOf(a.button) >= 0) showMode(a.button);
     if (a) showModel(a);
@@ -197,9 +197,8 @@
       state3('no answer', 'bad', 'No answer from the Homebrew Channel.', 'No answer from the Homebrew Channel. Local Voice needs root and the Homebrew Channel.');
     } else if (a.blocked) {
       state3('blocked', 'bad', a.enabled ? 'On, waiting for the microphone service' : 'Off, and the microphone service is off',
-        a.enabled ?
-        'Blocked: this TV\'s microphone service is turned off, so apps get no microphone. A privacy tool may have done this. In Life\'s Good Without Spying 0.12 or later, turn on all Local Voice exceptions in its Exceptions tab and choose Apply changes. This resumes by itself once the service is back.' :
-        'This TV\'s microphone service is also turned off, and it has to be back before this can work. A privacy tool may have done this. In Life\'s Good Without Spying 0.12 or later, turn on all Local Voice exceptions in its Exceptions tab and choose Apply changes.');
+        'The TV’s microphone service is off. If you use Life’s Good Without Spying, enable all Local Voice exceptions and choose Apply changes. Use 0.12.4 or later on TVs with a separate HID service.' +
+        (a.enabled ? ' Local Voice will resume automatically.' : ''));
     } else if (a.error) {
       state3('problem', 'bad', a.enabled ? 'On, with a problem' : 'Off', a.error);
     } else if (a.running) {
@@ -232,7 +231,7 @@
       var same = JSON.stringify(a) === JSON.stringify(state);
       busy = false;
       if (!same) show(a);
-      else watchLevel(a && a.running);
+      else watchLevel(a && a.running && !a.error);
     });
   }
   // The arrow keys move to the nearest button that way, on the main page or the models panel.
@@ -245,6 +244,9 @@
   function move(dx, dy) {
     var all = buttons(), at = document.activeElement;
     if (all.indexOf(at) < 0) return all.length && all[0].focus();
+    // Language tags are accessible by Tab and the pointer. The remote's arrow
+    // keys move between model actions and pack controls, including when leaving a tag.
+    all = all.filter(function (b) { return !b.classList.contains('language-tag'); });
     var a = at.getBoundingClientRect(), ax = a.left + a.width / 2, ay = a.top + a.height / 2;
     var inLine = null, lineScore = Infinity, near = null, nearScore = Infinity, any = null, anyScore = Infinity;
     all.forEach(function (b) {
@@ -396,6 +398,7 @@
     else if (e.keyCode === 38) move(0, -1);
     else if (e.keyCode === 40) move(0, 1);
     else if (!place() && buttons().length) buttons()[0].focus();
+    if (window.ModelView.isOpen() && e.keyCode >= 37 && e.keyCode <= 40) e.preventDefault();
   });
   // Laid out at 1200x675; zoom to fill the window (1.6 on the TV).
   function fit() {

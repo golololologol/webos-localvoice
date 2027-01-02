@@ -20,11 +20,13 @@ var correctNames = require('./names');
 var NAME = 'com.webos.service.voiceconductor';
 var API = '/usr/share/luna-service2/api-permissions.d/' + NAME + '.api.json';
 var VOICEINPUT = 'luna://com.webos.service.voiceinput/';
+var HIDRAW_INPUT = 'luna://com.webos.service.voiceinput.hidraw/';
 var HIDRAW_SERVICE = '/usr/share/luna-service2/services.d/com.webos.service.voiceinput.hidraw.service';
 var MIC = '{"deviceType":"remote","keyType":"thinQtv"}';
 var MIC_SUBSCRIBE = '{"deviceType":"remote","keyType":"thinQtv","subscribe":true}';
 var APP = path.dirname(__dirname), RUNTIME = path.join(APP, 'runtime');
 var RUN = '/tmp/localvoice', LOG = RUN + '/log.txt';
+var REGISTRATION_FAILED = RUN + '/registration-failed';
 var CONF = '/var/lib/webosbrew/localvoice.conf';
 var SPEECH = '/var/lib/webosbrew/localvoice.speech';  // the speech level, if set
 var MODEL = '/var/lib/webosbrew/localvoice.model';    // the chosen model's id
@@ -82,6 +84,7 @@ var WINDOW = 3200;          // 0.1 s of 16 kHz 16-bit audio
 var LEVEL_LOG = 25;         // windows whose level is logged when debugging
 var DEVICE_WAIT = 4000;     // how long to retry while the remote wakes
 var STREAM_WAIT = 2000;     // how long a stream may take to open
+var PROBE_WAIT = 500;       // initial silence on a single-bus TV with both services
 var STREAM_STOP_WAIT = 800; // maximum wait for voiceinput to release the microphone
 var SOCKET_WAIT = 6000;     // how long the socket may take to appear
 var AUDIO_WAIT = 2500;      // maximum gap between microphone packets
@@ -219,12 +222,15 @@ function showHeard(s, text, hint) {
 // everything resumes when voiceinput is back.
 var BLOCKED = "Voice is blocked: this TV's microphone service is turned off";
 function blocked() {
-  try {
-    var mounts = fs.readFileSync('/proc/mounts', 'utf8');
-    return /\/usr\/s?bin\/voiceinput /.test(mounts) ||
-      (fs.existsSync(HIDRAW_SERVICE) && /\/usr\/s?bin\/voiceinput_hidraw /.test(mounts));
+  var mounts;
+  try { mounts = fs.readFileSync('/proc/self/mountinfo', 'utf8'); }
+  catch (e) {
+    try { mounts = fs.readFileSync('/proc/mounts', 'utf8'); } catch (ignored) { return false; }
   }
-  catch (e) { return false; }
+  // A jailed microphone can have its Luna service file stubbed instead.
+  return /\/usr\/s?bin\/voiceinput |\/lifesgoodwithoutspying\.services\/com\.webos\.service\.voiceinput\.service /.test(mounts) ||
+    (fs.existsSync(HIDRAW_SERVICE) &&
+     /\/usr\/s?bin\/voiceinput_hidraw |\/lifesgoodwithoutspying\.services\/com\.webos\.service\.voiceinput\.hidraw\.service /.test(mounts));
 }
 
 // --- the recogniser ------------------------------------------------------------------------
@@ -478,7 +484,15 @@ var handles = null, count = 0, current = null, lastForeground = null;
 var held = false, pressed = 0, holdTimer = null, field = false;
 var watcher = null;
 var micStopping = false, micPending = null;
+var preferredInput = null;
 var shuttingDown = false;
+
+// On single-handle systems the HID helper may be the only service that
+// answers. Use that as a first guess, then follow the audio on this TV.
+function microphone(split) {
+  if (!split) return VOICEINPUT;
+  return preferredInput || (singleBus ? HIDRAW_INPUT : VOICEINPUT);
+}
 
 function speechLevel() {
   try {
@@ -553,9 +567,9 @@ function send(s, o) {
 
 // voiceinput only lets the client that started a stream stop it, and otherwise runs to its 10 s
 // timeout and refuses new streams, so both calls go over this service's own bus connection.
-function stopStreaming(why) {
+function stopStreaming(input, why) {
   micStopping = true;
-  var c = handles[0].call(VOICEINPUT + 'stopStreaming', MIC);
+  var c;
   var done = false;
   var timer = setTimeout(function () { warn('stopStreaming (' + why + '): no reply'); finish(); }, STREAM_STOP_WAIT);
   function finish() {
@@ -567,8 +581,10 @@ function stopStreaming(why) {
     if (shuttingDown) return process.exit(0);
     var pending = micPending;
     micPending = null;
-    if (pending) openMic(pending);
+    if (pending) openMic(pending, true);
   }
+  try { c = handles[0].call(input + 'stopStreaming', MIC); }
+  catch (e) { warn('stopStreaming failed'); return finish(); }
   c.addListener('response', function (msg) {
     var p = String(msg.payload());
     if (!/"returnValue":\s*true/.test(p)) warn('stopStreaming (' + why + '): ' + p.replace(/\s+/g, ' ').slice(0, 120));
@@ -592,7 +608,7 @@ function stopMic(s) {
     // A stream can already be running even when its socket reply has not arrived.
     var stream = s.stream;
     s.stream = null;
-    stopStreaming('session ' + s.id);
+    stopStreaming(s.input, 'session ' + s.id);
     hang(stream);
   }
   s.socketPath = null;
@@ -617,12 +633,24 @@ function fail(s, message, note) {
   status(s, 'error', message, /^nothing/.test(note));
   close(s, note);
 }
-function retryMic(s, note) {
+function retryMic(s, note, switchInput) {
   if (s.closed || s.state !== 'listening') return;
   if (s.retried) return fail(s, 'The microphone is not available', note);
   s.retried = true;
   stopMic(s);
+  if (switchInput && s.splitMic) s.input = s.input === VOICEINPUT ? HIDRAW_INPUT : VOICEINPUT;
   openMic(s);
+}
+// A direct HID service may only implement device discovery. In that case
+// the normal service must do the streaming. Respect explicit refusals.
+function streamError(s, message) {
+  if (blocked()) return fail(s, BLOCKED, 'blocked');
+  if (/access denied|permission|not (?:allowed|permitted)|unauthorized/i.test(message)) {
+    return fail(s, 'The microphone is not available', 'microphone access denied');
+  }
+  var missing = /unknown (?:method|service)|service does not exist|not implemented|unsupported/i.test(message);
+  if (missing && !s.splitMic) return fail(s, 'The microphone is not available', 'no microphone service');
+  return retryMic(s, 'stream refused', missing || s.input === HIDRAW_INPUT);
 }
 // A sleeping Magic Remote disappears from getDevices. On split HID systems
 // voiceinput returns 10000 until Bluetooth has registered the remote again.
@@ -634,42 +662,53 @@ function waitForRemote(s) {
   hang(stream);
   var elapsed = Date.now() - s.begun;
   if (elapsed >= DEVICE_WAIT) return fail(s, 'The remote did not answer', 'remote not found');
+  // Some TVs leave the helper asleep after the microphone is re-enabled.
+  // Asking for devices starts it without opening a second audio stream.
+  if (s.splitMic && s.input === VOICEINPUT && !s.askedDevices && !blocked()) {
+    s.askedDevices = true;
+    try { bus(HIDRAW_INPUT + 'getDevices', {}); } catch (e) {}
+  }
   if (elapsed >= 800 && !s.wakeHint && !s.quiet) {
     s.wakeHint = true;
     toast('Move the Magic Remote to wake it');
   }
   s.retry = setTimeout(function () { openMic(s); }, elapsed < 400 ? 100 : 250);
 }
-function openMic(s) {
+function openMic(s, deferred) {
   if (shuttingDown || s.closed || s.state !== 'listening') return;
   // voiceinput permits one stream at a time. Wait for the previous stop, even
   // when its capture had been cancelled before the first reply.
   if (micStopping) { micPending = s; return; }
   if (s.stream) return;
-  var l = handles[0].subscribe(VOICEINPUT + 'startStreaming', MIC_SUBSCRIBE);
+  if ((deferred || s.retried || s.retry) && blocked()) return fail(s, BLOCKED, 'blocked');
+  var l;
+  try { l = handles[0].subscribe(s.input + 'startStreaming', MIC_SUBSCRIBE); }
+  catch (e) { return streamError(s, String(e)); }
   var out = '';
   s.stream = l;
   // A stale stream can swallow the request: clear it and try once more rather than hang.
   clearTimeout(s.noReply);
-  s.noReply = setTimeout(function () {
-    if (s.closed || s.socketPath || s.state !== 'listening') return;
+  var wait = s.splitMic && singleBus && !preferredInput && !s.retried ? PROBE_WAIT : STREAM_WAIT;
+  s.noReply = setTimeout(function timeout() {
+    if (s.closed || s.stream !== l || s.socketPath || s.state !== 'listening') return;
+    if (out && wait < STREAM_WAIT) {
+      s.noReply = setTimeout(timeout, STREAM_WAIT - wait);
+      wait = STREAM_WAIT;
+      return;
+    }
     warn('session ' + s.id + ' no stream: ' + out.replace(/\s+/g, ' ').slice(0, 160));
-    retryMic(s, 'no stream');
-  }, STREAM_WAIT);
+    retryMic(s, 'no stream', true);
+  }, wait);
   l.addListener('response', function (msg) {
     if (s.closed || s.stream !== l || s.socketPath) return;
     out = String(msg.payload());
-    if (/Unknown method/.test(out)) {
-      // Something else answers for voiceinput: retrying cannot help.
-      warn('session ' + s.id + ' no microphone service: ' + out.replace(/\s+/g, ' ').slice(0, 120));
-      return fail(s, blocked() ? BLOCKED : 'The microphone is not available', 'no microphone service');
-    }
+    if (/unknown method|service does not exist/i.test(out)) return streamError(s, out);
     if (/fail to find voice device/i.test(out)) return waitForRemote(s);
     var reply;
     try { reply = JSON.parse(out); } catch (e) { return; }
     if (reply && reply.returnValue === false && (reply.errorText || reply.errorCode)) {
       if (String(reply.errorCode) === '10000' && fs.existsSync(HIDRAW_SERVICE)) return waitForRemote(s);
-      return retryMic(s, 'stream refused');
+      return streamError(s, out);
     }
     if (!reply || reply.returnValue === false || typeof reply.socketPath !== 'string' ||
         reply.socketPath.charAt(0) !== '/' || reply.socketPath.indexOf('\0') !== -1) return;
@@ -683,7 +722,7 @@ function openMic(s) {
 }
 function audioTimeout(s) {
   if (s.closed || s.state !== 'listening') return;
-  if (!s.bytes) return retryMic(s, 'no audio');
+  if (!s.bytes) return retryMic(s, 'no audio', true);
   var remaining = AUDIO_WAIT - (Date.now() - s.lastAudio);
   if (remaining > 0) s.audioTimer = setTimeout(function () { audioTimeout(s); }, remaining);
   else capture(s, 'stream stalled');
@@ -702,11 +741,13 @@ function connect(s) {
       s.connectRetry = setTimeout(function () { connect(s); }, 150);
       return;
     }
-    if (!s.bytes) return retryMic(s, 'socket error');
+    if (!s.bytes) return retryMic(s, 'socket error', true);
     capture(s, 'stream ended');
   });
   c.on('data', function (d) {
-    if (s.sock !== c || s.closed || s.state !== 'listening') return;
+    if (s.sock !== c || s.closed || s.state !== 'listening' || !d.length) return;
+    // A successful subscription or stale socket alone proves nothing.
+    if (!s.bytes && s.splitMic) preferredInput = s.input;
     s.lastAudio = Date.now();
     if (!s.bytes && s.waitForMic) meterEvent({micReady: s.begun});
     s.bytes += d.length;
@@ -1004,6 +1045,7 @@ function start(m, h, earlyHold) {
   count++;
   var hidrawRemote = fs.existsSync(HIDRAW_SERVICE);
   var s = current = {id: count, message: m, handle: h, byButton: !m || (held && Date.now() - pressed < DEVICE_WAIT), quiet: quiet, keepCard: false, plain: field, ticket: 'localvoice' + count, begun: Date.now(), state: 'listening',
+    splitMic: hidrawRemote, input: microphone(hidrawRemote),
     speechLevel: speechLevel(), tuning: tuneAsked(), means: [], windows: [], levels: [], bytes: 0, closed: false,
     pending: Buffer.allocUnsafe(WINDOW), filled: 0, filter: new Audio.Filter(),
     sock: null, stream: null, socketPath: null, retried: false, waitForMic: hidrawRemote && !quiet && !field,
@@ -1243,7 +1285,7 @@ function watchField() {
 process.on('exit', function () {
   if (watcher) watcher.kill();
   if (engine.child) engine.child.kill();
-  forgetEngineModel();
+  if (handles) forgetEngineModel();
 });
 process.on('SIGTERM', function () {
   shuttingDown = true;
@@ -1273,6 +1315,7 @@ process.on('SIGUSR1', function () {
 // Always loads the model now; demand names the model that will load and leaves it unloaded until
 // a press, or unloads it after a while if it is loaded.
 function begin() {
+  if (!handles) return;
   if (engineMode() === 'always') return wake();
   clearTimeout(engine.retry);
   if (!engine.ready) try { fs.writeFileSync(ENGINE_MODEL, modelDir()); } catch (e) {}
@@ -1322,30 +1365,50 @@ methods['/interactor'] = methods['/interactor'] || {};
 ['register', 'setContext', 'reportActionResult'].forEach(function (n) { methods['/interactor'][n] = 1; });
 
 var tries = 0;
+// A newer palmbus rejects the public/private argument. Only fall back on
+// constructor errors about that signature, never on a busy name or a failed
+// method registration. The normal retry cleans up a partial pair first.
+var singleBus = false;
+function openHandles(opened) {
+  if (!singleBus) {
+    try {
+      opened.push(new palmbus.Handle(NAME, false));
+      opened.push(new palmbus.Handle(NAME, true));
+      return;
+    } catch (e) {
+      if (!/basic_string|legacy type|invalid.*arguments?|too many arguments/i.test(String(e))) throw e;
+      singleBus = true;
+      if (opened.length) throw e;
+    }
+  }
+  opened.push(new palmbus.Handle(NAME));
+}
 function take() {
   var opened = [];
   try {
-    // Handle(name, false) is the private bus and Handle(name, true) the public one.
-    handles = [false, true].map(function (isPublic) {
-      var h = new palmbus.Handle(NAME, isPublic);
-      opened.push(h);
+    openHandles(opened);
+    opened.forEach(function (h) {
       Object.keys(methods).forEach(function (c) {
         Object.keys(methods[c]).forEach(function (n) { h.registerMethod(c, n); });
       });
       h.addListener('request', function (m) { request(m, h); });
       h.addListener('cancel', function (m) { subscriptionCancelled(m, h); });
-      return h;
     });
-    log('name taken after ' + tries + ' retries');
-    watchField();
-    cardInstalled();
-    overlay.start(handles[0]);
   } catch (e) {
     opened.forEach(function (h) { try { h.unregister(); } catch (ignored) {} });
+    if (tries === 1) {
+      try { fs.writeFileSync(REGISTRATION_FAILED, String(process.pid)); } catch (ignored) {}
+    }
     if (++tries > 40) { warn('gave up on the name: ' + e); process.exit(1); }
-    setTimeout(take, 1000);
+    return setTimeout(take, 1000);
   }
+  handles = opened;
+  try { fs.unlinkSync(REGISTRATION_FAILED); } catch (ignored) {}
+  log('name taken after ' + tries + ' retries');
+  watchField();
+  cardInstalled();
+  overlay.start(handles[0]);
+  begin();
 }
 take();
-begin();
 setInterval(function () { return handles; }, 0x7fffffff);

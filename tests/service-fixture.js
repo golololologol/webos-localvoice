@@ -44,15 +44,19 @@ function service(hidraw, withDelivery) {
     children.push(child);
     return child;
   }
+  var probes = [];
   var handle = {
-    subscribe: function () {
+    subscribe: function (uri) {
       var c = call();
+      c.uri = uri;
       starts.push(c);
       return c;
     },
     call: function (uri) {
-      assert.ok(uri.endsWith('/stopStreaming'));
       var c = call();
+      c.uri = uri;
+      if (uri.endsWith('/getDevices')) { probes.push(c); return c; }
+      assert.ok(uri.endsWith('/stopStreaming'));
       stops.push(c);
       return c;
     },
@@ -60,7 +64,7 @@ function service(hidraw, withDelivery) {
   };
   var fakeFs = {
     readFileSync: function (name) {
-      if (name.endsWith('.api.json') || name === '/proc/mounts') return '';
+      if (name.endsWith('.api.json') || name === '/proc/mounts' || name === '/proc/self/mountinfo') return '';
       if (name === '/proc/meminfo') return 'MemAvailable: 999999 kB';
       if (name.endsWith('.model')) return 'test';
       throw new Error('not present');
@@ -79,8 +83,9 @@ function service(hidraw, withDelivery) {
     process: {on: function (name, fn) { signals[name] = fn; }},
     require: function (module) {
       if (module === 'fs') return fakeFs;
-      if (module === 'net') return {connect: function () {
+      if (module === 'net') return {connect: function (socketPath) {
         var s = new EventEmitter();
+        s.path = socketPath;
         s.destroy = function () { s.destroyed = true; s.emit('close'); };
         sockets.push(s);
         return s;
@@ -102,9 +107,8 @@ function service(hidraw, withDelivery) {
   var modelDir = context.modelDir;
   context.modelDir = function () { return 'test'; };
   context.speechLevel = function () { return 100; };
-  context.blocked = function () { return false; };
   return {context: context, handle: handle, starts: starts, stops: stops, sockets: sockets,
-    subscribed: subscribed, children: children, signals: signals, tick: tick, modelCatalog: modelCatalog, modelDir: modelDir};
+    probes: probes, subscribed: subscribed, children: children, signals: signals, tick: tick, modelCatalog: modelCatalog, modelDir: modelDir};
 }
 
 function request(token, method, payload, sender) {

@@ -2,6 +2,18 @@
 
 Local Voice targets rooted LG webOS TVs with the Homebrew Channel. The app chooses an audio service, a window type and a recognition engine separately. A TV can run Local Voice even when a particular model is unavailable.
 
+## Microphone changes in 0.7.2
+
+The [C6 report](https://github.com/haywirephoenix/webos-localvoice/issues/3) and [C4 report](https://github.com/haywirephoenix/webos-localvoice/issues/4) describe TVs that reject the older way of registering a voice service. Local Voice now recognises that error and registers once on those TVs. Older TVs keep their two bus connections.
+
+On a TV with a separate HID microphone service, Local Voice can try either route. It tries HID first on the single-connection system and the standard service first on the older one. If the first service stays silent, Local Voice stops that attempt before trying the other. The first request can take longer. Once audio arrives, Local Voice remembers which route worked until the service restarts.
+
+If you use Life’s Good Without Spying on a split-service TV, use 0.12.4 or later. Enable the Local Voice exceptions for both microphone services and the voice service name, then apply the changes. Local Voice respects blocked services and leaves your privacy settings alone.
+
+We tested the packaged app with simulated webOS calls and prerecorded speech over a local socket. The ARM64 engine ran under emulation with Node 20.12.2, and the ARMv7 engine with Node 8.12. Both returned the expected phrase. The single-connection test also covered consecutive app microphone requests. **A physical C6 test is still needed.**
+
+If an app rejects Web Speech with `not-allowed` before it sends a recognition request, try the remote microphone button instead. That permission is controlled by the app and webOS. See [the YouTube Extended discussion](https://github.com/NicholasBly/youtube-webos/issues/243).
+
 ## Checks for 0.7.1
 
 - **LG C3, webOS 24.** The app and its floating window updated in place. TinyASR loaded with the same model, enabled languages and microphone settings. This was an installation check.

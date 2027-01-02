@@ -25,7 +25,7 @@ var mic = source.slice(source.indexOf('function openMic('), source.indexOf('// S
     }}
   };
   vm.runInNewContext(mic, context);
-  context.openMic({id: 1, state: 'listening'});
+  context.openMic({id: 1, state: 'listening', input: context.VOICEINPUT});
   function reply(payload) {
     subscription.emit('response', {payload: function () { return JSON.stringify(payload); }});
   }

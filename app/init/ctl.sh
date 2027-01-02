@@ -139,6 +139,13 @@ node_pid() {
 }
 pid_running() { node_pid >/dev/null; }
 running_json() { pid_running && echo true || echo false; }
+registration_error() {
+    [ -s "$RUN/registration-failed" ] || return 0
+    owner=$(node_pid) || return 0
+    if [ "$owner" = "$(cat "$RUN/registration-failed" 2>/dev/null)" ]; then
+        echo "Waiting for the webOS voice service. Check whether another voice app is using it."
+    fi
+}
 # lifesgoodwithoutspying's Voice toggle stubs voiceinput too, and without it there is no mic,
 # unless the user allows this app's exception for it there. That is the user's choice
 # to make there: this only reads the result.
@@ -147,7 +154,12 @@ blocked_process() {
     # mount its stub over a jailed copy or a binary under /usr/bin.
     for mic in voiceinput voiceinput_hidraw; do
         [ "$mic" = voiceinput ] || [ -f "$HIDRAW_SERVICE" ] || continue
-        if awk -v mic="$mic" '$5 ~ "/usr/s?bin/" mic "$" { found = 1 } END { exit !found }' "$MOUNTS"; then
+        if awk -v mic="$mic" '
+            BEGIN { service = mic == "voiceinput" ? mic : "voiceinput[.]hidraw" }
+            $5 ~ "/usr/s?bin/" mic "$" ||
+            $4 ~ "/lifesgoodwithoutspying[.]services/com[.]webos[.]service[.]" service "[.]service$" { found = 1 }
+            END { exit !found }
+        ' "$MOUNTS"; then
             echo "$mic"
             return 0
         fi
@@ -439,7 +451,7 @@ cleanup_stub() {
 }
 
 case "$1" in
-    status) json true "" ;;
+    status) json true "$(registration_error)" ;;
     info)
         sys=$(luna-send -n 1 luna://com.webos.service.tv.systemproperty/getSystemInfo '{"keys":["modelName","firmwareVersion","sdkVersion"]}' 2>/dev/null | tail -n 1)
         case "$sys" in "{"*) ;; *) sys='{}' ;; esac
